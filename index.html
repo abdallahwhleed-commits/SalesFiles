@@ -1,206 +1,194 @@
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
-  <title>أرقام المندوبين</title>
-  <meta name="theme-color" content="#1d4ed8">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="المندوبين">
-  <link rel="apple-touch-icon" href="icons/icon-180.png">
-  <link rel="icon" type="image/png" href="icons/icon-192.png">
-  <script>
-    // Install manifest only over http(s); browsers block it when the file is opened directly.
-    if (location.protocol.startsWith('http')) document.write('<link rel="manifest" href="manifest.webmanifest">');
-  </script>
-  <link rel="stylesheet" href="styles.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f5e57">
+<meta name="description" content="أرشيف صور قوائم المشتريات وموادها حسب التاريخ">
+<title>أرشيف القوائم</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
 </head>
 <body>
 
-  <!-- ============ شاشة الدخول ============ -->
-  <section id="loginView" class="view login" hidden>
-    <div class="login-card">
-      <img src="icons/icon-192.png" alt="" class="login-logo">
-      <h1>أرقام المندوبين</h1>
-      <p class="muted">اكتب اسمك وإيميلك للدخول. بياناتك تُحفظ على إيميلك وترجع لك متى ما دخلت به مرة ثانية.</p>
-      <form id="loginForm" autocomplete="on">
-        <label class="field">
-          <span>الاسم</span>
-          <input id="loginName" name="name" type="text" required placeholder="مثال: أحمد" autocomplete="name">
-        </label>
-        <label class="field">
-          <span>الإيميل</span>
-          <input id="loginEmail" name="email" type="email" required placeholder="name@example.com" autocomplete="email" inputmode="email" dir="ltr">
-        </label>
-        <button type="submit" class="btn primary block">دخول</button>
-      </form>
-      <p id="modeNote" class="tiny muted"></p>
-    </div>
-  </section>
-
-  <!-- ============ الشاشة الرئيسية ============ -->
-  <section id="mainView" class="view main" hidden>
-    <header class="topbar">
-      <div class="topbar-row">
-        <div>
-          <div class="hello" id="helloText">أهلاً</div>
-          <h1 class="title">المندوبين</h1>
-        </div>
-        <button class="icon-btn" id="settingsBtn" aria-label="الإعدادات">
-          <svg viewBox="0 0 24 24"><path d="M12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Zm7.43-2.53c.04-.32.07-.64.07-.97s-.03-.66-.07-1l2.11-1.63a.5.5 0 0 0 .12-.64l-2-3.46a.5.5 0 0 0-.61-.22l-2.49 1a7.3 7.3 0 0 0-1.69-.98l-.38-2.65A.49.49 0 0 0 14 2h-4a.49.49 0 0 0-.49.42l-.38 2.65c-.61.25-1.17.58-1.69.98l-2.49-1a.5.5 0 0 0-.61.22l-2 3.46a.49.49 0 0 0 .12.64L4.57 11c-.04.34-.07.67-.07 1s.03.65.07.97l-2.11 1.66a.49.49 0 0 0-.12.64l2 3.46c.12.22.39.3.61.22l2.49-1.01c.52.4 1.08.73 1.69.98l.38 2.65c.03.24.24.43.49.43h4c.25 0 .46-.19.49-.43l.38-2.65c.61-.25 1.17-.58 1.69-.98l2.49 1.01c.22.08.49 0 .61-.22l2-3.46a.5.5 0 0 0-.12-.64l-2.11-1.66Z"/></svg>
-        </button>
-      </div>
-      <div class="search">
-        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5Zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14Z"/></svg>
-        <input id="searchInput" type="search" placeholder="ابحث عن شركة، مذخر، اسم أو رقم…" autocomplete="off" enterkeyhint="search">
-        <button id="clearSearch" class="clear" aria-label="مسح" hidden>✕</button>
-      </div>
-      <div class="segmented" id="tabs">
-        <button data-tab="reps" class="active">المندوبين <span id="repsCount"></span></button>
-        <button data-tab="companies">الشركات والمذاخر <span id="compCount"></span></button>
-      </div>
-    </header>
-
-    <main id="list" class="list"></main>
-
-    <button id="addBtn" class="fab" aria-label="إضافة مندوب">
-      <svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2Z"/></svg>
-      <span>إضافة مندوب</span>
-    </button>
-  </section>
-
-  <!-- ============ نافذة الإضافة / التعديل ============ -->
-  <div id="repSheet" class="sheet-wrap" hidden>
-    <div class="backdrop" data-close></div>
-    <form class="sheet" id="repForm" novalidate>
-      <div class="sheet-head">
-        <button type="button" class="link" data-close>إلغاء</button>
-        <h2 id="repSheetTitle">مندوب جديد</h2>
-        <button type="submit" class="link strong">حفظ</button>
-      </div>
-      <div class="sheet-body">
-        <label class="field">
-          <span>اسم المندوب</span>
-          <input id="fName" type="text" required placeholder="اسم المندوب" autocomplete="off">
-        </label>
-        <label class="field">
-          <span>رقم الموبايل</span>
-          <input id="fPhone" type="tel" required placeholder="07xx xxx xxxx" inputmode="tel" dir="ltr" autocomplete="off">
-          <small id="phoneHint" class="hint"></small>
-        </label>
-
-        <div class="field">
-          <span>الواتساب</span>
-          <div class="wa-toggle" id="waToggle">
-            <button type="button" data-wa="same" class="active">نفس الرقم</button>
-            <button type="button" data-wa="other">رقم آخر</button>
-            <button type="button" data-wa="none">ما عنده واتساب</button>
-          </div>
-          <input id="fWaPhone" type="tel" placeholder="رقم الواتساب" inputmode="tel" dir="ltr" autocomplete="off" hidden>
-          <small id="waHint" class="hint"></small>
-        </div>
-
-        <div class="field">
-          <span>الشركات <small class="muted">(اكتب اسم الشركة واضغط "إضافة" — تقدر تضيف أكثر من شركة)</small></span>
-          <div class="chips-input" data-kind="companies">
-            <div class="chips"></div>
-            <div class="chip-entry">
-              <input type="text" placeholder="اسم الشركة" autocomplete="off" enterkeyhint="done">
-              <button type="button" class="btn small">إضافة</button>
-            </div>
-            <div class="suggest"></div>
-          </div>
-        </div>
-
-        <div class="field">
-          <span>المذخر <small class="muted">(اختياري)</small></span>
-          <div class="chips-input" data-kind="warehouses">
-            <div class="chips"></div>
-            <div class="chip-entry">
-              <input type="text" placeholder="اسم المذخر" autocomplete="off" enterkeyhint="done">
-              <button type="button" class="btn small">إضافة</button>
-            </div>
-            <div class="suggest"></div>
-          </div>
-        </div>
-
-        <label class="field">
-          <span>ملاحظات <small class="muted">(اختياري)</small></span>
-          <textarea id="fNotes" rows="2" placeholder="مثال: يمر يوم الأحد، مسؤول عن منطقة…"></textarea>
-        </label>
-
-        <button type="submit" class="btn primary block">حفظ</button>
-        <button type="button" id="deleteRepBtn" class="btn danger block" hidden>حذف المندوب</button>
-      </div>
+<!-- ============ شاشة الدخول ============ -->
+<section id="login" hidden>
+  <div class="login-card">
+    <img src="icons/icon-192.png" alt="" class="login-logo">
+    <h1>أرشيف القوائم</h1>
+    <p class="muted">سجّل باسمك وإيميلك ورقم هاتفك. بنفس هذه البيانات ترجع لقوائمك في أي وقت حتى بعد تسجيل الخروج.</p>
+    <form id="loginForm" autocomplete="on" novalidate>
+      <label>الاسم <input id="inName" name="name" autocomplete="name" required></label>
+      <label>الإيميل <input id="inEmail" name="email" type="email" inputmode="email" autocomplete="email" dir="ltr" required></label>
+      <label>رقم الموبايل <input id="inPhone" name="tel" type="tel" inputmode="tel" autocomplete="tel" dir="ltr" required></label>
+      <p id="loginErr" class="error" hidden></p>
+      <button class="btn primary big" type="submit" id="loginBtn">دخول</button>
     </form>
+    <p class="muted small">إذا كان الحساب موجوداً يتم الدخول إليه، وإذا كان جديداً يتم إنشاؤه.</p>
   </div>
+</section>
 
-  <!-- ============ خيارات الاتصال ============ -->
-  <div id="callSheet" class="sheet-wrap action" hidden>
-    <div class="backdrop" data-close></div>
-    <div class="action-sheet">
-      <div class="action-group">
-        <div class="action-title" id="callTitle"></div>
-        <a id="waLink" class="action-item wa" target="_blank" rel="noopener">
-          <svg viewBox="0 0 24 24"><path d="M17.47 14.38c-.3-.15-1.75-.86-2.02-.96-.27-.1-.47-.15-.67.15-.2.3-.77.96-.94 1.16-.17.2-.35.22-.64.07-.3-.15-1.25-.46-2.38-1.47-.88-.79-1.47-1.76-1.65-2.05-.17-.3-.02-.46.13-.6.13-.14.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.03-.52-.07-.15-.67-1.6-.92-2.2-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.07-.79.37-.27.3-1.04 1.02-1.04 2.48s1.07 2.88 1.21 3.08c.15.2 2.1 3.2 5.08 4.49.71.31 1.26.49 1.7.63.71.22 1.36.19 1.87.12.57-.09 1.75-.72 2-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35ZM12.04 21.5h-.01a9.47 9.47 0 0 1-4.82-1.32l-.35-.21-3.58.94.96-3.49-.23-.36a9.43 9.43 0 0 1-1.45-5.04c0-5.22 4.25-9.47 9.48-9.47 2.53 0 4.91.99 6.7 2.78a9.4 9.4 0 0 1 2.77 6.7c0 5.23-4.25 9.47-9.47 9.47Zm8.06-17.54A11.33 11.33 0 0 0 12.04.62C5.76.62.65 5.73.65 12.01c0 2 .52 3.96 1.52 5.69L.55 23.6l6.04-1.58a11.36 11.36 0 0 0 5.44 1.38h.01c6.28 0 11.39-5.11 11.39-11.39 0-3.04-1.18-5.9-3.33-8.05Z"/></svg>
-          <span id="waLabel">واتساب</span>
-        </a>
-        <div id="noWaNote" class="no-wa-note" hidden>
-          ⚠️ هذا المندوب <b>ما عنده واتساب</b> على رقمه.
-        </div>
-        <a id="smsLink" class="action-item sms" hidden>
-          <svg viewBox="0 0 24 24"><path d="M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2ZM9 11H7V9h2v2Zm4 0h-2V9h2v2Zm4 0h-2V9h2v2Z"/></svg>
-          دعوة لفتح واتساب (رسالة SMS)
-        </a>
-        <a id="telLink" class="action-item tel">
-          <svg viewBox="0 0 24 24"><path d="M6.62 10.79a15.15 15.15 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.02-.24c1.12.37 2.33.57 3.57.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1.02l-2.2 2.2Z"/></svg>
-          اتصال عادي (خط)
-        </a>
-        <button type="button" id="copyBtn" class="action-item">
-          <svg viewBox="0 0 24 24"><path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1Zm3 4H8a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Zm0 16H8V7h11v14Z"/></svg>
-          نسخ الرقم
+<!-- ============ التطبيق ============ -->
+<div id="app" hidden>
+  <header class="topbar">
+    <button class="icon-btn" id="backBtn" aria-label="رجوع" hidden>
+      <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+    </button>
+    <div class="tb-title">
+      <strong id="tbTitle"></strong>
+      <span id="tbSub" class="sync"></span>
+    </div>
+    <button class="icon-btn" id="menuBtn" aria-label="القائمة">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+    </button>
+  </header>
+
+  <main id="pages">
+    <!-- الأشهر -->
+    <section class="page" id="pHome">
+      <form class="search" id="searchForm">
+        <input id="searchText" inputmode="numeric" placeholder="ابحث بالتاريخ: 1/1/2027" dir="ltr" autocomplete="off">
+        <button type="button" class="icon-btn" id="pickDateBtn" aria-label="اختيار تاريخ">
+          <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
         </button>
-        <button type="button" id="toggleWaBtn" class="wa-mark"></button>
+        <input type="date" id="searchDate" class="hidden-date" tabindex="-1" aria-hidden="true">
+        <button class="btn primary" type="submit">عرض</button>
+      </form>
+      <div class="yearbar">
+        <button class="icon-btn" id="yearPrev" aria-label="السنة السابقة"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+        <button class="year" id="yearLabel"></button>
+        <button class="icon-btn" id="yearNext" aria-label="السنة التالية"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
       </div>
-      <button type="button" class="action-item cancel" data-close>إلغاء</button>
-    </div>
-  </div>
+      <div class="month-grid" id="monthGrid"></div>
+    </section>
 
-  <!-- ============ الإعدادات ============ -->
-  <div id="settingsSheet" class="sheet-wrap" hidden>
-    <div class="backdrop" data-close></div>
-    <div class="sheet">
-      <div class="sheet-head">
-        <span></span>
-        <h2>الإعدادات</h2>
-        <button type="button" class="link strong" data-close>تم</button>
-      </div>
-      <div class="sheet-body">
-        <div class="info-box">
-          <div><strong id="sName"></strong></div>
-          <div class="muted" id="sEmail" dir="ltr"></div>
-          <div class="tiny" id="sMode"></div>
+    <!-- أيام الشهر -->
+    <section class="page" id="pMonth" hidden>
+      <div class="day-list" id="dayList"></div>
+    </section>
+
+    <!-- قوائم اليوم -->
+    <section class="page" id="pDay" hidden>
+      <div id="dayBanner"></div>
+      <div class="inv-grid" id="invGrid"></div>
+    </section>
+
+    <!-- المواد -->
+    <section class="page" id="pMaterials" hidden>
+      <div class="mat-search">
+        <input id="matQuery" type="search" placeholder="ابحث عن اسم المادة…" autocomplete="off" dir="auto">
+        <div class="mat-filters">
+          <select id="matYear"></select>
+          <select id="matMonth"></select>
         </div>
-        <label class="field">
-          <span>رمز الدولة (للواتساب)</span>
-          <input id="countryCode" type="tel" inputmode="numeric" dir="ltr" placeholder="964">
-          <small class="hint">الأرقام التي تبدأ بـ 0 يُضاف لها هذا الرمز تلقائياً عند فتح الواتساب. العراق 964.</small>
-        </label>
-        <button type="button" id="exportBtn" class="btn block">تصدير نسخة احتياطية</button>
-        <label class="btn block file-btn">
-          استيراد نسخة احتياطية
-          <input type="file" id="importInput" accept="application/json,.json" hidden>
-        </label>
-        <button type="button" id="logoutBtn" class="btn danger block">تسجيل الخروج</button>
       </div>
+      <div id="matInfo" class="muted small mat-info"></div>
+      <div class="mat-list" id="matList"></div>
+    </section>
+
+    <!-- تفاصيل مادة -->
+    <section class="page" id="pMatDetail" hidden>
+      <div id="matSummary" class="mat-summary"></div>
+      <div id="matRows" class="mat-rows"></div>
+    </section>
+  </main>
+
+  <nav class="tabbar" id="tabbar">
+    <button class="tab" data-tab="home">
+      <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+      <span>القوائم</span>
+    </button>
+    <button class="tab-cam" id="tabCam" aria-label="تصوير قوائم اليوم">
+      <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+    </button>
+    <button class="tab" data-tab="materials">
+      <svg viewBox="0 0 24 24"><path d="M10.5 3.5l-7 7a4.2 4.2 0 0 0 6 6l7-7a4.2 4.2 0 0 0-6-6zM7 7l6 6"/></svg>
+      <span>المواد</span>
+    </button>
+  </nav>
+
+  <button class="fab" id="dayFab" hidden>
+    <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+    <span>تصوير قوائم</span>
+  </button>
+</div>
+
+<input type="file" id="camInput" accept="image/*" capture="environment" hidden>
+<input type="file" id="galInput" accept="image/*" multiple hidden>
+<input type="file" id="importInput" accept="application/json,.json" hidden>
+
+<!-- ============ نافذة سفلية ============ -->
+<div id="sheet" class="sheet-back" hidden>
+  <div class="sheet" role="dialog" aria-modal="true">
+    <div class="sheet-handle"></div>
+    <div id="sheetBody"></div>
+  </div>
+</div>
+
+<!-- ============ الكاميرا (ماسح القوائم) ============ -->
+<div id="scanner" class="scanner" hidden>
+  <video id="scanVideo" playsinline muted autoplay></video>
+  <div class="scan-frame"></div>
+  <div class="scan-top">
+    <button class="icon-btn light" id="scanClose" aria-label="إغلاق"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <span id="scanTitle"></span>
+    <span class="spacer"></span>
+    <button class="icon-btn light" id="scanTorch" aria-label="الفلاش" hidden><svg viewBox="0 0 24 24"><path d="M13 2L5 14h6l-1 8 8-12h-6z"/></svg></button>
+  </div>
+  <p class="scan-hint" id="scanHint">ضع القائمة كاملة داخل الإطار وثبّت الهاتف</p>
+  <div class="scan-strip" id="scanStrip"></div>
+  <div class="scan-bottom">
+    <button class="scan-gal" id="scanGallery" aria-label="من المعرض"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 17l-5-5-9 8"/></svg></button>
+    <button class="shutter" id="scanShutter" aria-label="التقاط"></button>
+    <button class="scan-done" id="scanDone">تم</button>
+  </div>
+  <div class="scan-flash" id="scanFlash"></div>
+</div>
+
+<!-- ============ تعديل حواف الورقة ============ -->
+<div id="crop" class="crop" hidden>
+  <div class="viewer-top">
+    <button class="icon-btn light" id="cropCancel" aria-label="إلغاء"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <span>اسحب الزوايا على حواف الورقة</span>
+    <span class="spacer"></span>
+  </div>
+  <div class="crop-stage" id="cropStage">
+    <div class="crop-box" id="cropBox">
+      <img id="cropImg" alt="">
+      <svg id="cropSvg"><polygon id="cropPoly"/></svg>
     </div>
   </div>
+  <div class="crop-bottom">
+    <button class="btn ghost" id="cropReset">كامل الصورة</button>
+    <button class="btn ghost" id="cropRotate">تدوير ↻ <span id="cropRotLabel"></span></button>
+    <button class="btn primary" id="cropApply">تطبيق</button>
+  </div>
+</div>
 
-  <div id="toast" class="toast" hidden></div>
+<!-- ============ عارض الصور ============ -->
+<div id="viewer" class="viewer" hidden>
+  <div class="viewer-top">
+    <button class="icon-btn light" id="vClose" aria-label="إغلاق"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <span id="vInfo"></span>
+    <span class="spacer"></span>
+    <button class="icon-btn light" id="vShare" aria-label="مشاركة"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.2 10.8l7.6-4.4M8.2 13.2l7.6 4.4"/></svg></button>
+    <button class="icon-btn light" id="vCrop" aria-label="تعديل الحواف"><svg viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14"/></svg></button>
+    <button class="icon-btn light" id="vMove" aria-label="تغيير التاريخ"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg></button>
+    <button class="icon-btn light" id="vDelete" aria-label="حذف"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button>
+  </div>
+  <div class="viewer-stage" id="vStage">
+    <img id="vImg" alt="">
+    <div class="vloading" id="vLoading" hidden>جاري تحميل الصورة الكاملة…</div>
+  </div>
+  <button class="vnav vprev" id="vPrev" aria-label="السابقة"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+  <button class="vnav vnext" id="vNext" aria-label="التالية"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+  <div class="vdata" id="vData"></div>
+</div>
 
-  <script src="firebase-config.js"></script>
-  <script src="app.js"></script>
+<div id="toast" class="toast" hidden></div>
+
+<script type="module" src="app.js"></script>
 </body>
 </html>

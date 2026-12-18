@@ -1,14 +1,13 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Each email has its own document and its own reps list.
-    // The users list itself cannot be read, so data is reachable
-    // only by someone who knows the exact email.
-    match /users/{email} {
-      allow get, write: if email.matches('^[^@/]+@[^@/]+$');
+    // كل حساب له مجلد باسم رقم سري مشتق من (الإيميل + الهاتف)
+    match /users/{uid} {
+      allow get, create, update: if request.auth != null;
+      allow list, delete: if false;          // لا يمكن لأحد عرض قائمة الحسابات
 
-      match /reps/{repId} {
-        allow read, write: if email.matches('^[^@/]+@[^@/]+$');
+      match /{sub=**} {
+        allow read, write: if request.auth != null;
       }
     }
   }
