@@ -1,15 +1,11 @@
-// إعدادات السحابة (Firebase).
-// اتركها null ليعمل البرنامج على الهاتف فقط (بدون سحابة).
-// بعد إنشاء مشروع Firebase الصق الإعدادات هنا بدل null — راجع ملف README.md
-//
-// مثال:
-// export const firebaseConfig = {
-//   apiKey: "AIza...",
-//   authDomain: "my-project.firebaseapp.com",
-//   projectId: "my-project",
-//   storageBucket: "my-project.appspot.com",
-//   messagingSenderId: "123456789",
-//   appId: "1:123456789:web:abc123"
-// };
-
-export const firebaseConfig = null;
+// إعدادات Firebase (مشروع salesfiles-ce157)
+// البرنامج يقرأ هذا الملف كنص ويستخرج القيم منه، لذلك يمكن لصق
+// الكود الذي يعطيه Firebase كما هو (حتى مع <script> و import) وسيعمل.
+const firebaseConfig = {
+  apiKey: "AIzaSyCg6SViywQB18XG5oeZqKW55gDeZS_1KaE",
+  authDomain: "salesfiles-ce157.firebaseapp.com",
+  projectId: "salesfiles-ce157",
+  storageBucket: "salesfiles-ce157.firebasestorage.app",
+  messagingSenderId: "919060636687",
+  appId: "1:919060636687:web:a04a0fa1b5bfc0a9efaf7a"
+};

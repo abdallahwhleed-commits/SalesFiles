@@ -1,12 +1,11 @@
 // يجعل البرنامج يفتح فوراً وبدون إنترنت
-const VERSION = 'v2';
+const VERSION = 'v7';
 const SHELL = [
-  './', 'index.html', 'styles.css', 'app.js', 'sha256.js', 'db.js', 'cloud.js', 'ocr.js',
+  './', 'index.html', 'styles.css', 'app.js', 'sha256.js', 'db.js', 'cloud.js',
   'scanner.js', 'scan-worker.js', 'firebase-config.js',
   'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 const FB_HOST = 'www.gstatic.com';
-const SDK_HOST = 'esm.sh';
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open('shell-' + VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -24,7 +23,7 @@ self.addEventListener('fetch', e => {
   const url = new URL(req.url);
 
   // ملفات Firebase: من الذاكرة أولاً (لا تتغير لأنها مرقّمة بالإصدار)
-  if ((url.host === FB_HOST && url.pathname.startsWith('/firebasejs/')) || url.host === SDK_HOST) {
+  if (url.host === FB_HOST && url.pathname.startsWith('/firebasejs/')) {
     e.respondWith(caches.open('firebase-lib').then(async c => {
       const hit = await c.match(req);
       if (hit) return hit;

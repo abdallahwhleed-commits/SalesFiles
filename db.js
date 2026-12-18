@@ -2,7 +2,7 @@
 let dbPromise;
 export function openDB() {
   if (!dbPromise) dbPromise = new Promise((res, rej) => {
-    const r = indexedDB.open('sales-archive', 2);
+    const r = indexedDB.open('sales-archive', 3);
     r.onupgradeneeded = e => {
       const d = r.result;
       if (e.oldVersion < 1) {
@@ -12,13 +12,11 @@ export function openDB() {
         p.createIndex('date', ['uid', 'date']);
         p.createIndex('pending', ['uid', 'pending']);
       }
-      if (e.oldVersion < 2) {
-        r.transaction.objectStore('photos').createIndex('ocr', ['uid', 'ocr']);
-        const it = d.createObjectStore('items', { keyPath: 'id' });
-        it.createIndex('uid', 'uid');
-        it.createIndex('photo', 'photoId');
-        d.createObjectStore('meta', { keyPath: 'k' });
-      }
+      if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', { keyPath: 'k' });
+      // أُزيلت القراءة الذكية والمواد (الإصدار 3): الصور نفسها لا تُمس
+      if (d.objectStoreNames.contains('items')) d.deleteObjectStore('items');
+      const ps = r.transaction.objectStore('photos');
+      if (ps.indexNames.contains('ocr')) ps.deleteIndex('ocr');
     };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
@@ -47,39 +45,5 @@ export const idb = {
 export async function getMeta(k, def = null) { const r = await idb.get('meta', k); return r ? r.v : def; }
 export function setMeta(k, v) { return idb.put('meta', { k, v }); }
 
-/* ---------- تطبيع أسماء المواد للبحث ---------- */
-export function normText(s) {
-  return String(s || '').toLowerCase()
-    .replace(/[٠-٩]/g, d => d.charCodeAt(0) - 0x0660)
-    .replace(/[أإآٱ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/[ًٌٍَُِّْـ]/g, '');
-}
-export const matKey = s => normText(s).replace(/[^\p{L}\p{N}]+/gu, '');
-
-/* حفظ صورة القائمة مع تحديث فهرس المواد في نفس العملية */
-export async function savePhoto(p) {
-  const t = (await openDB()).transaction(['photos', 'items'], 'readwrite');
-  const ps = t.objectStore('photos'), is = t.objectStore('items');
-  ps.put(p);
-  const keys = await req(is.index('photo').getAllKeys(p.id));
-  keys.forEach(k => is.delete(k));
-  if (!p.deleted && Array.isArray(p.items)) {
-    p.items.forEach((it, i) => {
-      if (!it.name) return;
-      is.put({
-        id: `${p.id}#${i}`, uid: p.uid, photoId: p.id, key: matKey(it.name), name: it.name,
-        qty: it.quantity || '', bonus: it.bonus || '', price: it.price || '',
-        date: p.date, ym: p.ym, supplier: p.supplier || '', invoiceNo: p.invoiceNo || '',
-      });
-    });
-  }
-  await done(t);
-}
-
-export async function removePhoto(id) {
-  const t = (await openDB()).transaction(['photos', 'items'], 'readwrite');
-  t.objectStore('photos').delete(id);
-  const is = t.objectStore('items');
-  const keys = await req(is.index('photo').getAllKeys(id));
-  keys.forEach(k => is.delete(k));
-  await done(t);
-}
+export const savePhoto = p => idb.put('photos', p);
+export const removePhoto = id => idb.del('photos', id);

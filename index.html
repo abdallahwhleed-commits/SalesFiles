@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f5e57">
-<meta name="description" content="أرشيف صور قوائم المشتريات وموادها حسب التاريخ">
+<meta name="theme-color" content="#0b2f6b">
+<meta name="description" content="أرشيف صور قوائم المشتريات حسب التاريخ">
 <title>أرشيف القوائم</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
@@ -71,41 +71,14 @@
 
     <!-- قوائم اليوم -->
     <section class="page" id="pDay" hidden>
-      <div id="dayBanner"></div>
       <div class="inv-grid" id="invGrid"></div>
-    </section>
-
-    <!-- المواد -->
-    <section class="page" id="pMaterials" hidden>
-      <div class="mat-search">
-        <input id="matQuery" type="search" placeholder="ابحث عن اسم المادة…" autocomplete="off" dir="auto">
-        <div class="mat-filters">
-          <select id="matYear"></select>
-          <select id="matMonth"></select>
-        </div>
-      </div>
-      <div id="matInfo" class="muted small mat-info"></div>
-      <div class="mat-list" id="matList"></div>
-    </section>
-
-    <!-- تفاصيل مادة -->
-    <section class="page" id="pMatDetail" hidden>
-      <div id="matSummary" class="mat-summary"></div>
-      <div id="matRows" class="mat-rows"></div>
     </section>
   </main>
 
   <nav class="tabbar" id="tabbar">
-    <button class="tab" data-tab="home">
-      <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
-      <span>القوائم</span>
-    </button>
-    <button class="tab-cam" id="tabCam" aria-label="تصوير قوائم اليوم">
+    <button class="btn primary big camwide" id="tabCam">
       <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
-    </button>
-    <button class="tab" data-tab="materials">
-      <svg viewBox="0 0 24 24"><path d="M10.5 3.5l-7 7a4.2 4.2 0 0 0 6 6l7-7a4.2 4.2 0 0 0-6-6zM7 7l6 6"/></svg>
-      <span>المواد</span>
+      <span>تصوير قوائم اليوم</span>
     </button>
   </nav>
 
@@ -161,7 +134,7 @@
     </div>
   </div>
   <div class="crop-bottom">
-    <button class="btn ghost" id="cropReset">كامل الصورة</button>
+    <button class="btn ghost" id="cropReset">الصورة الأصلية</button>
     <button class="btn ghost" id="cropRotate">تدوير ↻ <span id="cropRotLabel"></span></button>
     <button class="btn primary" id="cropApply">تطبيق</button>
   </div>
@@ -184,7 +157,6 @@
   </div>
   <button class="vnav vprev" id="vPrev" aria-label="السابقة"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
   <button class="vnav vnext" id="vNext" aria-label="التالية"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
-  <div class="vdata" id="vData"></div>
 </div>
 
 <div id="toast" class="toast" hidden></div>

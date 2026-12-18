@@ -1,7 +1,6 @@
 import { sha256hex } from './sha256.js';
-import { idb, savePhoto, removePhoto, getMeta, setMeta, matKey } from './db.js';
-import { cloudEnabled, initCloud, cloudApi, dataURLToBlob } from './cloud.js';
-import { readInvoice } from './ocr.js';
+import { idb, savePhoto, removePhoto, getMeta, setMeta } from './db.js';
+import { cloudEnabled, initCloud, cloudApi, dataURLToBlob, cloudSetupHint, noteCloudError } from './cloud.js';
 
 /* =========================================================
    أدوات عامة
@@ -23,7 +22,7 @@ const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const plural = (n, [one, two, few, many]) => n === 1 ? `${one}` : n === 2 ? two : `${n} ${n <= 10 ? few : many}`;
 const nLists = n => plural(n, ['قائمة واحدة', 'قائمتان', 'قوائم', 'قائمة']);
-const nItems = n => plural(n, ['مادة واحدة', 'مادتان', 'مواد', 'مادة']);
+const fmtTime = t => { const d = new Date(t); return `${d.getHours() % 12 || 12}:${pad(d.getMinutes())} ${d.getHours() < 12 ? 'ص' : 'م'}`; };
 
 function parseUserDate(text) {
   const t = toLatinDigits(text).trim();
@@ -83,11 +82,14 @@ async function login(name, email, phone) {
    ========================================================= */
 let worker = null, wSeq = 0, localScanner = null;
 const wJobs = new Map();
-async function scanLocal(blob, opts) {
+async function scanLocal(op, blob, opts) {
   localScanner ||= await import('./scanner.js');
-  return localScanner.processCapture(blob, opts);
+  return op === 'straighten' ? localScanner.straighten(blob, opts)
+    : op === 'cloud' ? localScanner.compressForCloud(blob)
+    : localScanner.makeVariants(blob);
 }
-function scanImage(blob, opts = {}) {
+/* op: 'variants' (صورة مصغرة) أو 'straighten' (تقويم يدوي) أو 'cloud' (نسخة مضغوطة للسحابة) */
+function scanImage(op, blob, opts = {}) {
   if (worker === null) {
     worker = false;
     if (typeof OffscreenCanvas !== 'undefined' && 'Worker' in window) {
@@ -101,15 +103,15 @@ function scanImage(blob, opts = {}) {
         worker.onerror = e => {
           console.warn('scan worker failed, using main thread', e);
           worker = false;
-          for (const [id, j] of wJobs) { wJobs.delete(id); scanLocal(j.blob, j.opts).then(j.res, j.rej); }
+          for (const [id, j] of wJobs) { wJobs.delete(id); scanLocal(j.op, j.blob, j.opts).then(j.res, j.rej); }
         };
       } catch { worker = false; }
     }
   }
   if (worker) return new Promise((res, rej) => {
-    const id = ++wSeq; wJobs.set(id, { res, rej, blob, opts }); worker.postMessage({ id, blob, opts });
+    const id = ++wSeq; wJobs.set(id, { res, rej, op, blob, opts }); worker.postMessage({ id, op, blob, opts });
   });
-  return scanLocal(blob, opts);
+  return scanLocal(op, blob, opts);
 }
 
 /* حفظ أي تعديل محلي: يرفع رقم المراجعة ويعلّمه للرفع */
@@ -117,36 +119,37 @@ async function commit(rec) {
   rec.rev = (rec.rev || 0) + 1;
   rec.pending = 1;
   await savePhoto(rec);
-  matCache = null;
 }
 
-let scanChain = Promise.resolve();
-const processingByDate = new Map();
+/* حفظ الصورة الأصلية فوراً كما هي (بدون ضغط أو تعديل) وعرضها،
+   ثم تجهيز صورة مصغرة للعرض السريع في الخلفية */
+let variantChain = Promise.resolve();
+let saveChain = Promise.resolve();
 function enqueueCapture(blob, date, replaceId = null, capturedAt = Date.now()) {
-  processingByDate.set(date, (processingByDate.get(date) || 0) + 1);
-  refreshPage();
-  scanChain = scanChain.then(async () => {
+  saveChain = saveChain.then(async () => {
+    let rec = replaceId ? await idb.get('photos', replaceId) : null;
+    if (!rec || rec.deleted) rec = { id: newId(), uid: user.uid, date, ym: date.slice(0, 7), createdAt: capturedAt, deleted: 0 };
+    Object.assign(rec, {
+      full: blob, orig: null, thumb: null, quad: null, rot: 0,
+      ver: (rec.ver || 0) + 1, fullDirty: 1,
+    });
+    await commit(rec);
+    refreshPage();
+    prepareVariants(rec.id, rec.ver, blob);
+  }).catch(e => { console.error(e); toast('تعذّر حفظ إحدى الصور'); });
+  return saveChain;
+}
+function prepareVariants(id, ver, blob) {
+  variantChain = variantChain.then(async () => {
     try {
-      const r = await scanImage(blob, {});
-      let rec = replaceId ? await idb.get('photos', replaceId) : null;
-      if (!rec || rec.deleted) rec = { id: newId(), uid: user.uid, date, ym: date.slice(0, 7), createdAt: capturedAt, deleted: 0 };
-      Object.assign(rec, {
-        full: r.full, thumb: r.thumb, orig: r.orig, quad: r.quad, rot: r.rot,
-        ver: (rec.ver || 0) + 1, fullDirty: 1,
-        ocr: 'queued', ocrNote: '', supplier: '', invoiceNo: '', invoiceDate: '', total: '', items: [],
-      });
-      await commit(rec);
-    } catch (e) {
-      console.error(e);
-      toast('تعذّرت معالجة إحدى الصور');
-    } finally {
-      const n = (processingByDate.get(date) || 1) - 1;
-      n ? processingByDate.set(date, n) : processingByDate.delete(date);
-      refreshPage();
-      ocrLoop(); sync();
-    }
+      const v = await scanImage('variants', blob);
+      const fresh = await idb.get('photos', id);
+      if (!fresh || fresh.deleted || fresh.ver !== ver) return;
+      fresh.thumb = v.thumb;
+      await commit(fresh);
+    } catch (e) { console.error('thumb failed', e); }
+    refreshPage(); sync();
   });
-  return scanChain;
 }
 
 /* =========================================================
@@ -180,101 +183,6 @@ async function getFull(p) {
 }
 
 /* =========================================================
-   قراءة القوائم (الذكاء الاصطناعي)
-   ========================================================= */
-const reading = new Set();
-let ocrActive = 0, ocrBlocked = null, ocrPausedUntil = 0;
-const getApiKey = () => getMeta('apiKey', '');
-
-async function ocrLoop() {
-  if (!user || ocrBlocked || Date.now() < ocrPausedUntil || !navigator.onLine) return;
-  const mock = window.__sfMockOcr;
-  const key = mock ? 'mock' : await getApiKey();
-  if (!key) return;
-  while (ocrActive < 2) {
-    const q = (await idb.byIndex('photos', 'ocr', [user.uid, 'queued']))
-      .filter(p => !p.deleted && !reading.has(p.id)).sort((a, b) => a.createdAt - b.createdAt);
-    if (!q.length || ocrActive >= 2) break;
-    const p = q[0];
-    reading.add(p.id); ocrActive++;
-    refreshPage();
-    readOne(p, key, mock).finally(() => { reading.delete(p.id); ocrActive--; refreshPage(); ocrLoop(); });
-  }
-}
-
-async function readOne(p, key, mock) {
-  let res;
-  try {
-    const full = p.full || await getFull(p);
-    if (!full) { ocrPausedUntil = Date.now() + 30_000; return; }
-    res = mock ? await mock(p) : await readInvoice(key, full);
-  } catch (e) {
-    console.warn('ocr failed', e);
-    if (e.code === 'auth') { ocrBlocked = e.message; toast(e.message, 4000); return; }
-    if (e.code === 'network') { ocrPausedUntil = Date.now() + 30_000; return; }
-    const fresh = await idb.get('photos', p.id);
-    if (!fresh || fresh.deleted || fresh.ver !== p.ver) return;
-    fresh.ocr = 'error'; fresh.ocrNote = e.message || 'تعذّرت القراءة';
-    await commit(fresh); sync();
-    return;
-  }
-  const fresh = await idb.get('photos', p.id);
-  if (!fresh || fresh.deleted || fresh.ver !== p.ver || fresh.ocr !== 'queued') return;
-  const clean = s => String(s ?? '').trim();
-  fresh.supplier = clean(res.supplier);
-  fresh.invoiceNo = toLatinDigits(clean(res.invoice_number));
-  fresh.invoiceDate = clean(res.invoice_date);
-  fresh.total = clean(res.total);
-  fresh.items = (res.items || []).filter(i => clean(i.name)).map(i => ({
-    name: clean(i.name), quantity: toLatinDigits(clean(i.quantity)), bonus: toLatinDigits(clean(i.bonus)),
-    price: toLatinDigits(clean(i.price)), expiry: clean(i.expiry),
-  }));
-  if (!res.is_invoice) { fresh.ocr = 'unclear'; fresh.ocrNote = clean(res.problem) || 'الصورة لا تبدو قائمة مشتريات'; }
-  else if (!res.readable) { fresh.ocr = 'unclear'; fresh.ocrNote = clean(res.problem) || 'بعض البيانات غير واضحة، صوّر القائمة مرة أخرى'; }
-  else { fresh.ocr = 'done'; fresh.ocrNote = ''; }
-  // صفحة ثانية من نفس القائمة: تأخذ اسم المذخر والرقم من الصفحة السابقة
-  if (fresh.ocr !== 'unclear' && !fresh.supplier && !fresh.invoiceNo) {
-    const day = await photosOfDay(fresh.date);
-    const prev = day.filter(x => x.createdAt < fresh.createdAt && (x.supplier || x.invoiceNo)).pop();
-    if (prev && fresh.createdAt - prev.createdAt < 20 * 60_000) {
-      fresh.supplier = prev.supplier; fresh.invoiceNo = prev.invoiceNo; fresh.ocrNote = 'تكملة للقائمة السابقة';
-    }
-  }
-  await commit(fresh);
-  sync();
-  if (fresh.ocr === 'unclear') notifyUnclear(fresh);
-}
-
-// القوائم غير الواضحة التي لم نُنبّه عليها بعد (مثلاً كانت الكاميرا مفتوحة)
-const unclearQueue = new Set();
-async function maybePromptUnclear() {
-  if (!unclearQueue.size || overlayOpen()) return;
-  const top = topPage();
-  for (const id of unclearQueue) {
-    const p = await idb.get('photos', id);
-    if (!p || p.deleted || p.ocr !== 'unclear') { unclearQueue.delete(id); continue; }
-    if (top?.type === 'day' && top.date === p.date) { unclearQueue.delete(id); return notifyUnclear(p); }
-  }
-}
-async function notifyUnclear(p) {
-  const top = topPage();
-  const day = await photosOfDay(p.date);
-  const n = day.findIndex(x => x.id === p.id) + 1;
-  if (top?.type === 'day' && top.date === p.date && !overlayOpen()) {
-    unclearQueue.delete(p.id);
-    openSheet(`<h3>القائمة ${n} غير واضحة</h3>
-      <div class="vnote bad">${esc(p.ocrNote)}</div>
-      <div class="row"><button class="btn" data-no>لاحقاً</button><button class="btn primary" data-retake>إعادة التصوير</button></div>`, b => {
-      b.querySelector('[data-no]').onclick = () => closeSheet();
-      b.querySelector('[data-retake]').onclick = () => openScanner(p.date, p.id);
-    });
-  } else {
-    unclearQueue.add(p.id);
-    if (topEntry()?.type !== 'scanner') toast(`القائمة ${n} بتاريخ ${fmtDate(p.date)} غير واضحة — أعد تصويرها`, 4000);
-  }
-}
-
-/* =========================================================
    المزامنة مع السحابة
    ========================================================= */
 let syncing = false, syncAgain = false, syncError = false;
@@ -292,17 +200,19 @@ async function sync() {
       updateStatus(pend.length);
       try {
         if (p.deleted) { await cloudApi.deletePhoto(p); await removePhoto(p.id); continue; }
-        await cloudApi.putPhoto(p, !!p.fullDirty);
+        // السحابة تأخذ نسخة مضغوطة (أقل من 900 كيلوبايت) والأصل يبقى على الهاتف
+        const img = p.fullDirty && p.full ? await scanImage('cloud', p.full) : null;
+        await cloudApi.putPhoto(p, img);
         const fresh = await idb.get('photos', p.id);
         if (!fresh) continue;
         if (fresh.ver === p.ver) fresh.fullDirty = 0;
         if (fresh.rev === p.rev) fresh.pending = 0;
         await savePhoto(fresh);
-      } catch (e) { console.warn('sync item failed', e); syncError = true; break; }
+      } catch (e) { console.warn('sync item failed', e); noteCloudError(e); syncError = true; break; }
     }
     if (await pullChanges()) refreshPage();
   } catch (e) {
-    console.warn(e); syncError = true;
+    console.warn(e); noteCloudError(e); syncError = true;
   } finally {
     syncing = false;
     updateStatus();
@@ -324,16 +234,14 @@ async function pullChanges() {
     const sameImage = l && l.ver === d.ver;
     await savePhoto({
       id: d.id, uid: user.uid, date: d.date, ym: d.ym, createdAt: d.createdAt, deleted: 0,
-      thumb: await dataURLToBlob(d.thumb), full: sameImage ? l.full : null, orig: sameImage ? l.orig : null,
+      thumb: d.thumb ? await dataURLToBlob(d.thumb) : (sameImage ? l.thumb : null),
+      full: sameImage ? l.full : null, orig: sameImage ? l.orig : null,
       quad: sameImage ? l.quad : null, rot: sameImage ? l.rot : 0,
       ver: d.ver || 0, rev: d.rev || 0, pending: 0, fullDirty: 0,
-      ocr: d.ocr || 'done', ocrNote: d.ocrNote || '', supplier: d.supplier || '', invoiceNo: d.invoiceNo || '',
-      invoiceDate: d.invoiceDate || '', total: d.total || '', items: d.items || [],
     });
     changed = true;
   }
   if (max > since) await setMeta(ck, max);
-  if (changed) matCache = null;
   return changed;
 }
 
@@ -344,9 +252,13 @@ async function updateStatus(n) {
   let t, c;
   if (!cloudEnabled) { t = 'محفوظ على الهاتف'; c = 'off'; }
   else if (!navigator.onLine) { t = n ? `بدون إنترنت • ${n} بانتظار الرفع` : 'بدون إنترنت • محفوظ على الهاتف'; c = 'off'; }
-  else if (syncing && n) { t = `جاري الرفع… (${n})`; c = 'pending'; }
-  else if (syncError) { t = n ? `تعذّر الرفع • ${n} محفوظة على الهاتف` : 'تعذّر الاتصال بالسحابة'; c = 'err'; }
-  else if (n) { t = `${n} بانتظار الرفع`; c = 'pending'; }
+  else if (syncing && n) { t = `جاري المزامنة… (${n})`; c = 'pending'; }
+  else if (syncError) {
+    const hint = cloudSetupHint();
+    t = hint ? `السحابة غير جاهزة: ${hint}` : n ? `تعذّر الرفع • ${n} محفوظة على الهاتف` : 'تعذّر الاتصال بالسحابة';
+    c = 'err';
+  }
+  else if (n) { t = `${n} بانتظار المزامنة`; c = 'pending'; }
   else { t = 'محفوظ على الهاتف والسحابة'; c = ''; }
   statusText = t; statusClass = c;
   if (stack.length === 1) setSub(t, 'dot ' + c);
@@ -355,7 +267,7 @@ async function updateStatus(n) {
 /* =========================================================
    التنقل بين الصفحات (زر الرجوع في أندرويد يعمل طبيعياً)
    ========================================================= */
-const PAGES = { home: 'pHome', materials: 'pMaterials', month: 'pMonth', day: 'pDay', mat: 'pMatDetail' };
+const PAGES = { home: 'pHome', month: 'pMonth', day: 'pDay' };
 const OVERLAYS = new Set(['sheet', 'viewer', 'scanner', 'crop']);
 const stack = [];
 let afterPop = null;
@@ -391,7 +303,6 @@ window.addEventListener('popstate', e => {
   if (top && !isOverlay(top)) showPage(top);
   else if (top?.type === 'viewer') showViewerItem();
   const f = afterPop; afterPop = null; f?.();
-  setTimeout(maybePromptUnclear, 300);
 });
 function leave(e) {
   if (!e) return;
@@ -410,7 +321,6 @@ async function showPage(e) {
   $('#backBtn').hidden = root;
   $('#tabbar').hidden = !root;
   $('#dayFab').hidden = e.type !== 'day';
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === e.type));
   await renderPage(e);
   if (topPage() === e) $('#pages').scrollTop = e.scroll || 0;
   if (e.type === 'month' && e.scroll === undefined) {
@@ -422,8 +332,6 @@ function renderPage(e) {
   if (e.type === 'home') return renderHome();
   if (e.type === 'month') return renderMonth(e);
   if (e.type === 'day') return renderDay(e);
-  if (e.type === 'materials') return renderMaterials();
-  if (e.type === 'mat') return renderMatDetail(e);
 }
 let refreshTimer;
 function refreshPage() {
@@ -432,7 +340,7 @@ function refreshPage() {
     if (!user) return;
     const p = topPage();
     if (p) await renderPage(p);
-    if (topEntry()?.type === 'viewer') refreshViewerData();
+    if (topEntry()?.type === 'viewer') refreshViewer();
   }, 120);
 }
 
@@ -492,12 +400,9 @@ async function renderMonth(e) {
   for (let d = 1; d <= days; d++) {
     const iso = `${year}-${pad(month)}-${pad(d)}`;
     const ps = byDay.get(iso) || [];
-    const suppliers = [...new Set(ps.map(p => p.supplier).filter(Boolean))];
-    const unclear = ps.filter(p => p.ocr === 'unclear').length;
     const b = document.createElement('button');
     b.className = 'drow' + (ps.length ? '' : ' none') + (iso === today ? ' today' : '') + (iso > today ? ' future' : '') + (dayOfWeek(iso) === 5 ? ' friday' : '');
-    let sub = ps.length ? (suppliers.join('، ') || nLists(ps.length)) : 'لا توجد قوائم';
-    if (unclear) sub = `⚠ ${unclear} غير واضحة • ` + sub;
+    const sub = ps.length ? nLists(ps.length) : 'لا توجد قوائم';
     b.innerHTML = `<span class="dnum">${d}</span>
       <span class="dmain"><b>${weekday(iso)}${iso === today ? ' <span class="chip">اليوم</span>' : ''}</b><span>${esc(sub)}</span></span>
       <span class="dcount">${ps.length}</span>`;
@@ -513,26 +418,9 @@ async function renderDay(e) {
   setTitle(`${weekday(date)} ${fmtDate(date)}`);
   const items = await photosOfDay(date);
   setSub(items.length ? nLists(items.length) : (date === todayISO() ? 'صوّر قوائم اليوم' : 'لا توجد قوائم'));
-  // تنبيهات
-  const banners = [];
-  const proc = processingByDate.get(date) || 0;
-  if (proc) banners.push(`<div class="banner info"><span class="spin"></span>جاري تحسين ${proc === 1 ? 'صورة' : proc + ' صور'}…</div>`);
-  const queued = items.filter(p => p.ocr === 'queued');
-  if (queued.length) {
-    const key = window.__sfMockOcr ? 'mock' : await getApiKey();
-    if (!key) banners.push(`<div class="banner warn">لقراءة المواد تلقائياً أضف مفتاح القراءة الذكية<button class="btn" data-act="key">إضافة</button></div>`);
-    else if (ocrBlocked) banners.push(`<div class="banner bad">${esc(ocrBlocked)}<button class="btn" data-act="key">تعديل</button></div>`);
-    else if (!navigator.onLine) banners.push(`<div class="banner warn">${queued.length} بانتظار الإنترنت لقراءة المواد</div>`);
-    else banners.push(`<div class="banner info"><span class="spin"></span>جاري قراءة ${queued.length === 1 ? 'قائمة' : nLists(queued.length)}…</div>`);
-  }
-  const unclear = items.filter(p => p.ocr === 'unclear');
-  if (unclear.length) banners.push(`<div class="banner bad">${unclear.length === 1 ? 'قائمة غير واضحة' : unclear.length + ' قوائم غير واضحة'} — اضغط عليها وأعد تصويرها</div>`);
-  $('#dayBanner').innerHTML = banners.join('');
-  $('#dayBanner').querySelectorAll('[data-act=key]').forEach(b => b.onclick = openKeySheet);
-
   dayURLs.forEach(u => URL.revokeObjectURL(u)); dayURLs = [];
   const grid = $('#invGrid');
-  if (!items.length && !proc) {
+  if (!items.length) {
     grid.innerHTML = `<div class="empty" style="grid-column:1/-1">
       <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
       <p>لا توجد قوائم بهذا اليوم</p>
@@ -544,108 +432,15 @@ async function renderDay(e) {
   items.forEach((p, i) => {
     const b = document.createElement('button');
     b.className = 'inv';
-    const url = URL.createObjectURL(p.thumb); dayURLs.push(url);
-    let st = '';
-    if (reading.has(p.id)) st = '<span class="st reading"><span class="spin"></span>جاري القراءة</span>';
-    else if (p.ocr === 'queued') st = '<span class="st queued">بانتظار القراءة</span>';
-    else if (p.ocr === 'unclear') st = '<span class="st unclear">غير واضحة</span>';
-    else if (p.ocr === 'error') st = '<span class="st error">تعذّرت القراءة</span>';
-    const lines = [];
-    if (p.invoiceNo) lines.push(`رقم ${esc(p.invoiceNo)}`);
-    if (p.items?.length) lines.push(nItems(p.items.length));
-    b.innerHTML = `<div class="ith"><img loading="lazy" decoding="async" alt="" src="${url}"><span class="inum">${i + 1}</span>${st}</div>
-      <div class="iinfo"><b>${esc(p.supplier || `قائمة ${i + 1}`)}</b><span>${lines.join(' • ') || '&nbsp;'}</span></div>`;
+    // قبل جاهزية المصغرة تُعرض الصورة الأصلية مباشرة
+    const src = p.thumb || p.full;
+    const url = src ? URL.createObjectURL(src) : ''; if (url) dayURLs.push(url);
+    b.innerHTML = `<div class="ith">${url ? `<img loading="lazy" decoding="async" alt="" src="${url}">` : ''}<span class="inum">${i + 1}</span></div>
+      <div class="iinfo"><b>قائمة ${i + 1}</b><span>${fmtTime(p.createdAt)}</span></div>`;
     b.onclick = () => openViewer(items, i);
     frag.append(b);
   });
-  for (let k = 0; k < proc; k++) {
-    const ph = document.createElement('div');
-    ph.className = 'inv ph';
-    ph.innerHTML = `<div class="ith"><span class="spin"></span></div><div class="iinfo"><b>جاري التحسين…</b><span>&nbsp;</span></div>`;
-    frag.append(ph);
-  }
   grid.replaceChildren(frag);
-}
-
-/* ---------- المواد ---------- */
-let matCache = null;
-async function loadItems() {
-  if (!matCache) matCache = await idb.byIndex('items', 'uid', user.uid);
-  return matCache;
-}
-function fillMatFilters(items) {
-  const ySel = $('#matYear'), mSel = $('#matMonth');
-  const years = [...new Set(items.map(i => i.date.slice(0, 4)))].sort().reverse();
-  const cy = ySel.value;
-  ySel.innerHTML = `<option value="">كل السنوات</option>` + years.map(y => `<option>${y}</option>`).join('');
-  if (years.includes(cy)) ySel.value = cy;
-  if (!mSel.options.length) mSel.innerHTML = `<option value="">كل الأشهر</option>` + MONTHS.map((n, i) => `<option value="${pad(i + 1)}">${i + 1} - ${n}</option>`).join('');
-}
-function groupItems(items) {
-  const groups = new Map();
-  for (const it of items) {
-    let g = groups.get(it.key);
-    if (!g) groups.set(it.key, g = { key: it.key, names: new Map(), rows: [], last: '' });
-    g.names.set(it.name, (g.names.get(it.name) || 0) + 1);
-    g.rows.push(it);
-    if (it.date > g.last) g.last = it.date;
-  }
-  for (const g of groups.values()) g.name = [...g.names.entries()].sort((a, b) => b[1] - a[1])[0][0];
-  return [...groups.values()];
-}
-async function renderMaterials() {
-  setTitle('المواد'); setSub('ابحث عن مادة لتعرف متى ومن أين اشتريتها');
-  const all = await loadItems();
-  fillMatFilters(all);
-  const y = $('#matYear').value, m = $('#matMonth').value;
-  const q = matKey($('#matQuery').value);
-  const rows = all.filter(it => (!y || it.date.startsWith(y)) && (!m || it.date.slice(5, 7) === m) && (!q || it.key.includes(q)));
-  let groups = groupItems(rows);
-  if (q) groups.sort((a, b) => (b.key.startsWith(q) - a.key.startsWith(q)) || (b.rows.length - a.rows.length));
-  else groups.sort((a, b) => b.last.localeCompare(a.last) || b.rows.length - a.rows.length);
-  $('#matInfo').textContent = all.length
-    ? `${groups.length} مادة • ${rows.length} عملية شراء`
-    : '';
-  const list = $('#matList');
-  if (!all.length) {
-    list.innerHTML = `<div class="empty"><svg viewBox="0 0 24 24"><path d="M10.5 3.5l-7 7a4.2 4.2 0 0 0 6 6l7-7a4.2 4.2 0 0 0-6-6zM7 7l6 6"/></svg>
-      <p>لا توجد مواد بعد.<br>عند تصوير القوائم تُقرأ المواد تلقائياً وتظهر هنا.</p></div>`;
-    return;
-  }
-  if (!groups.length) { list.innerHTML = `<div class="empty"><p>لا توجد مادة بهذا الاسم</p></div>`; return; }
-  const frag = document.createDocumentFragment();
-  for (const g of groups.slice(0, 250)) {
-    const b = document.createElement('button');
-    b.className = 'mrow';
-    const sup = [...new Set(g.rows.map(r => r.supplier).filter(Boolean))];
-    b.innerHTML = `<div class="mm"><b>${esc(g.name)}</b><span>آخر شراء ${fmtDate(g.last)}${sup.length ? ' • ' + esc(sup.slice(0, 2).join('، ')) + (sup.length > 2 ? '…' : '') : ''}</span></div>
-      <span class="mc">${g.rows.length}</span>`;
-    b.onclick = () => push({ type: 'mat', key: g.key, name: g.name });
-    frag.append(b);
-  }
-  list.replaceChildren(frag);
-}
-async function renderMatDetail(e) {
-  const rows = (await loadItems()).filter(i => i.key === e.key).sort((a, b) => b.date.localeCompare(a.date));
-  setTitle(e.name); setSub(rows.length ? `${rows.length} عملية شراء` : '');
-  const sup = new Set(rows.map(r => r.supplier).filter(Boolean));
-  const qtySum = rows.reduce((s, r) => s + (parseFloat(r.qty) || 0), 0);
-  $('#matSummary').innerHTML = `<h2>${esc(e.name)}</h2>
-    <p>اشتريتها ${rows.length === 1 ? 'مرة واحدة' : rows.length === 2 ? 'مرتين' : rows.length + ' مرات'}${sup.size ? ` من ${sup.size === 1 ? 'مذخر واحد' : sup.size + ' مذاخر'}` : ''}${qtySum ? ` • مجموع الكمية ${qtySum}` : ''}</p>`;
-  const frag = document.createDocumentFragment();
-  for (const r of rows) {
-    const b = document.createElement('button');
-    b.className = 'prow';
-    b.innerHTML = `<span class="pd">${weekday(r.date)} ${fmtDate(r.date)}</span>
-      <span class="pq">${esc(r.qty || '—')}${r.bonus ? `<small>+${esc(r.bonus)} بونص</small>` : ''}</span>
-      <span class="ps">مذخر: <b>${esc(r.supplier || 'غير معروف')}</b>${r.invoiceNo ? ` • قائمة رقم <b>${esc(r.invoiceNo)}</b>` : ''}${r.price ? ` • السعر ${esc(r.price)}` : ''}</span>`;
-    b.onclick = async () => {
-      const p = await idb.get('photos', r.photoId);
-      if (p && !p.deleted) openViewer([p], 0, r.name);
-    };
-    frag.append(b);
-  }
-  $('#matRows').replaceChildren(frag);
 }
 
 /* =========================================================
@@ -673,30 +468,14 @@ function confirmSheet(title, text, okLabel, danger = false) {
   });
 }
 
-function openKeySheet() {
-  getApiKey().then(key => openSheet(`<h3>القراءة الذكية للقوائم</h3>
-    <p class="muted small">البرنامج يقرأ المواد والكميات واسم المذخر ورقم القائمة باستخدام الذكاء الاصطناعي Claude.
-    يحتاج مفتاح API من <b dir="ltr">platform.claude.com</b> (تكلفة تقريبية: بضعة سنتات لكل قائمة). المفتاح يُحفظ على هذا الهاتف فقط.</p>
-    <label>المفتاح<input id="apiKeyIn" type="password" dir="ltr" placeholder="sk-ant-…" value="${esc(key)}" autocomplete="off"></label>
-    <div class="row"><button class="btn" data-no>إلغاء</button><button class="btn primary" data-ok>حفظ</button></div>`, b => {
-    b.querySelector('[data-no]').onclick = () => closeSheet();
-    b.querySelector('[data-ok]').onclick = async () => {
-      const v = b.querySelector('#apiKeyIn').value.trim();
-      await setMeta('apiKey', v);
-      ocrBlocked = null; ocrPausedUntil = 0;
-      closeSheet(() => { toast(v ? 'تم حفظ المفتاح' : 'تم حذف المفتاح'); refreshPage(); ocrLoop(); });
-    };
-  }));
-}
-
 function openMenu() {
   const item = (key, icon, label, sub = '', cls = '') =>
     `<button class="menu-item ${cls}" data-k="${key}"><svg viewBox="0 0 24 24">${icon}</svg><span>${label}${sub ? `<small>${sub}</small>` : ''}</span></button>`;
   openSheet(`<h3>${esc(user.name)}</h3><p class="muted small" dir="ltr" style="text-align:right;margin-top:-8px">${esc(user.email)} • ${esc(user.phone)}</p>
-    ${item('key', '<path d="M21 2l-2 2m-7.6 7.6a5.5 5.5 0 1 1-7.8 7.8 5.5 5.5 0 0 1 7.8-7.8zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>', 'القراءة الذكية للقوائم', 'مفتاح قراءة المواد تلقائياً')}
     ${cloudEnabled ? item('sync', '<path d="M4 12a8 8 0 0 1 14-5l2 2M20 12a8 8 0 0 1-14 5l-2-2M20 4v5h-5M4 20v-5h5"/>', 'مزامنة كاملة الآن', 'رفع المحفوظ وجلب كل القوائم من السحابة') : ''}
-    ${item('export', '<path d="M12 3v12M7 10l5 5 5-5M4 19h16"/>', 'حفظ نسخة احتياطية', 'ملف فيه كل القوائم وبياناتها')}
+    ${item('export', '<path d="M12 3v12M7 10l5 5 5-5M4 19h16"/>', 'حفظ نسخة احتياطية', 'ملف فيه كل صور القوائم')}
     ${item('import', '<path d="M12 15V3M7 8l5-5 5 5M4 19h16"/>', 'استرجاع نسخة احتياطية')}
+    ${item('wipe', '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>', 'مسح قوائم شهر كامل', 'لتفريغ مساحة السحابة — الحذف نهائي', 'danger')}
     ${item('logout', '<path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/>', 'تسجيل الخروج', 'قوائمك تبقى محفوظة وترجع لها بنفس البيانات', 'danger')}
     <div class="progress" id="menuProg" hidden><i></i></div>`, body => {
     body.querySelectorAll('[data-k]').forEach(b => b.onclick = () => menuAction(b.dataset.k, body));
@@ -704,7 +483,6 @@ function openMenu() {
 }
 
 async function menuAction(k, body) {
-  if (k === 'key') return openKeySheet();
   if (k === 'logout') {
     const n = (await idb.byIndex('photos', 'pending', [user.uid, 1])).length;
     const ok = await confirmSheet('تسجيل الخروج',
@@ -713,7 +491,7 @@ async function menuAction(k, body) {
     if (!ok) return;
     localStorage.removeItem('sales-archive-session');
     while (stack.length) leave(stack.pop());
-    user = null; matCache = null;
+    user = null;
     $('#loginForm').reset();
     show('login');
     return;
@@ -729,8 +507,71 @@ async function menuAction(k, body) {
     });
     return;
   }
+  if (k === 'wipe') return openWipeSheet();
   if (k === 'export') return exportBackup(body);
   if (k === 'import') closeSheet(() => $('#importInput').click());
+}
+
+/* ---------- مسح قوائم شهر كامل (من الهاتف والسحابة) ---------- */
+const WIPE_WORD = 'مسح';
+async function openWipeSheet() {
+  const tp = topPage(), now = new Date();
+  let y = tp?.type === 'month' ? tp.year : state.year;
+  let m = tp?.type === 'month' ? tp.month : (y === now.getFullYear() ? now.getMonth() + 1 : 1);
+  const years = [];
+  for (let k = now.getFullYear() + 1; k >= now.getFullYear() - 6; k--) years.push(k);
+  if (!years.includes(y)) years.push(y);
+
+  // الخطوة 1: اختيار الشهر
+  const step1 = async () => {
+    const counts = await yearCounts(y);
+    openSheet(`<h3>مسح قوائم شهر كامل</h3>
+      <p class="muted small">اختر الشهر. ستُحذف كل صور قوائمه من هذا الهاتف ومن السحابة.</p>
+      <div class="row" style="margin-top:0">
+        <label>السنة<select id="wpYear">${years.map(k => `<option value="${k}"${k === y ? ' selected' : ''}>${k}</option>`).join('')}</select></label>
+        <label>الشهر<select id="wpMonth">${MONTHS.map((n, i) => `<option value="${i + 1}"${i + 1 === m ? ' selected' : ''}>${i + 1} - ${n} (${counts[i + 1]})</option>`).join('')}</select></label>
+      </div>
+      <p class="wipe-count" id="wpCount">${counts[m] ? `في هذا الشهر ${nLists(counts[m])}` : 'لا توجد قوائم في هذا الشهر'}</p>
+      <div class="row"><button class="btn" data-no>إلغاء</button><button class="btn danger" data-next ${counts[m] ? '' : 'disabled'}>متابعة</button></div>`, b => {
+      b.querySelector('#wpYear').onchange = e => { y = +e.target.value; step1(); };
+      b.querySelector('#wpMonth').onchange = e => { m = +e.target.value; step1(); };
+      b.querySelector('[data-no]').onclick = () => closeSheet();
+      b.querySelector('[data-next]').onclick = () => step2(counts[m]);
+    });
+  };
+  // الخطوة 2: تأكيد إجباري بكتابة كلمة «مسح»
+  const step2 = n => {
+    openSheet(`<h3 class="danger-text">تأكيد المسح النهائي</h3>
+      <div class="wipe-warn">سيتم حذف <b>${nLists(n)}</b> من شهر <b>${MONTHS[m - 1]} ${y}</b> نهائياً من الهاتف ومن السحابة.<br><b>لا يمكن استرجاعها بعد المسح.</b></div>
+      <p class="muted small">إذا أردت الاحتفاظ بها، احفظ نسخة احتياطية أولاً من القائمة ☰.</p>
+      <label>للتأكيد اكتب كلمة «${WIPE_WORD}»<input id="wpWord" autocomplete="off"></label>
+      <div class="row"><button class="btn" data-no>إلغاء</button><button class="btn danger" data-ok disabled>مسح نهائي</button></div>`, b => {
+      const okBtn = b.querySelector('[data-ok]');
+      b.querySelector('#wpWord').oninput = e => { okBtn.disabled = e.target.value.trim() !== WIPE_WORD; };
+      b.querySelector('[data-no]').onclick = () => closeSheet();
+      okBtn.onclick = async () => {
+        if (b.querySelector('#wpWord').value.trim() !== WIPE_WORD) return;
+        okBtn.disabled = true; okBtn.textContent = 'جاري المسح…';
+        const done = await wipeMonth(y, m);
+        closeSheet(() => { toast(`تم مسح ${nLists(done)} من ${MONTHS[m - 1]} ${y}`, 3500); refreshPage(); updateStatus(); });
+      };
+    });
+  };
+  await step1();
+}
+
+async function wipeMonth(year, month) {
+  // نجلب آخر التغييرات أولاً حتى لا تبقى قوائم رُفعت من هاتف آخر
+  if (cloudEnabled && navigator.onLine) await sync().catch(() => {});
+  const list = await photosOfMonth(year, month);
+  for (const p of list) {
+    const fresh = await idb.get('photos', p.id);
+    if (!fresh) continue;
+    if (!cloudEnabled) await removePhoto(p.id);
+    else { Object.assign(fresh, { deleted: 1, full: null, orig: null, thumb: null }); await commit(fresh); }
+  }
+  sync();   // يحذفها من Firestore (وإن لم يوجد إنترنت فعند رجوعه)
+  return list.length;
 }
 
 /* ---------- النسخ الاحتياطي ---------- */
@@ -747,9 +588,8 @@ async function exportBackup(body) {
     if (!full) { try { full = await getFull(p); } catch { full = null; } }
     if (!full) missing++;
     parts.push((i ? ',' : '') + JSON.stringify({
-      id: p.id, date: p.date, createdAt: p.createdAt, ocr: p.ocr, ocrNote: p.ocrNote,
-      supplier: p.supplier, invoiceNo: p.invoiceNo, invoiceDate: p.invoiceDate, total: p.total, items: p.items || [],
-      thumb: await blobToDataURL(p.thumb), full: full ? await blobToDataURL(full) : null,
+      id: p.id, date: p.date, createdAt: p.createdAt,
+      thumb: p.thumb ? await blobToDataURL(p.thumb) : null, full: full ? await blobToDataURL(full) : null,
     }));
     bar.style.width = `${Math.round((i + 1) / all.length * 100)}%`;
   }
@@ -775,19 +615,19 @@ async function importBackup(file) {
     if (data.app !== 'sales-archive' || !Array.isArray(data.photos)) throw new Error('bad file');
     let added = 0;
     for (const r of data.photos) {
-      if (!r.date || !r.thumb) continue;
+      if (!r.date || !(r.thumb || r.full)) continue;
       if (r.id && await idb.get('photos', r.id)) continue;
-      const thumb = await dataURLToBlob(r.thumb);
-      await commit({
+      const full = r.full ? await dataURLToBlob(r.full) : await dataURLToBlob(r.thumb);
+      const rec = {
         id: r.id || newId(), uid: user.uid, date: r.date, ym: r.date.slice(0, 7), createdAt: r.createdAt || Date.now(),
-        thumb, full: r.full ? await dataURLToBlob(r.full) : thumb, orig: null, ver: 1, fullDirty: 1, deleted: 0,
-        ocr: r.ocr || (r.items?.length ? 'done' : 'queued'), ocrNote: r.ocrNote || '',
-        supplier: r.supplier || '', invoiceNo: r.invoiceNo || '', invoiceDate: r.invoiceDate || '', total: r.total || '', items: r.items || [],
-      });
+        thumb: r.thumb ? await dataURLToBlob(r.thumb) : null, full, orig: null, ver: 1, fullDirty: 1, deleted: 0,
+      };
+      await commit(rec);
+      if (!rec.thumb) prepareVariants(rec.id, rec.ver, full);
       added++;
     }
     toast(added ? `تم استرجاع ${added} قائمة` : 'كل القوائم موجودة مسبقاً');
-    refreshPage(); sync(); ocrLoop();
+    refreshPage(); sync();
   } catch (e) {
     console.warn(e); toast('الملف غير صالح');
   }
@@ -857,7 +697,7 @@ async function grabFrame() {
   const c = document.createElement('canvas');
   c.width = v.videoWidth; c.height = v.videoHeight;
   c.getContext('2d').drawImage(v, 0, 0);
-  return new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
+  return new Promise(r => c.toBlob(r, 'image/jpeg', 0.97));   // فقط إذا لم يدعم الهاتف التقاط الصورة الأصلية
 }
 
 let shooting = false;
@@ -881,11 +721,11 @@ async function shutter() {
 }
 
 /* =========================================================
-   عارض الصور + بيانات القائمة
+   عارض الصور (صور اليوم فقط)
    ========================================================= */
-let vItems = [], vIndex = 0, vURL = null, vSeq = 0, vDataOpen = false, vHighlight = '';
-function openViewer(items, idx, highlight = '') {
-  vItems = items; vIndex = idx; vHighlight = highlight;
+let vItems = [], vIndex = 0, vURL = null, vSeq = 0;
+function openViewer(items, idx) {
+  vItems = items; vIndex = idx;
   $('#viewer').hidden = false;
   push({ type: 'viewer' });
   showViewerItem();
@@ -908,13 +748,12 @@ async function showViewerItem() {
   $('#vPrev').hidden = $('#vNext').hidden = vItems.length < 2;
   $('#vPrev').disabled = vIndex <= 0;
   $('#vNext').disabled = vIndex >= vItems.length - 1;
-  renderVData(p);
   const setImg = blob => {
     if (vURL) URL.revokeObjectURL(vURL);
     vURL = URL.createObjectURL(blob); $('#vImg').src = vURL;
   };
   if (p.full) { $('#vLoading').hidden = true; setImg(p.full); return; }
-  setImg(p.thumb);
+  if (p.thumb) setImg(p.thumb); else $('#vImg').removeAttribute('src');
   $('#vLoading').hidden = false;
   try {
     const full = await getFull(p);
@@ -924,93 +763,10 @@ async function showViewerItem() {
   } catch (e) { console.warn(e); }
   if (seq === vSeq) $('#vLoading').hidden = true;
 }
-async function refreshViewerData() {
+async function refreshViewer() {
   const cur = vItems[vIndex]; if (!cur) return;
   const p = await idb.get('photos', cur.id);
-  if (!p) return;
-  const imgChanged = p.ver !== cur.ver;
-  vItems[vIndex] = p;
-  if (imgChanged) showViewerItem(); else renderVData(p);
-}
-
-function renderVData(p) {
-  const el = $('#vData');
-  el.classList.toggle('open', vDataOpen);
-  const n = p.items?.length || 0;
-  let title, sub;
-  if (reading.has(p.id) || p.ocr === 'queued') { title = 'جاري قراءة القائمة…'; sub = 'تظهر المواد هنا بعد القراءة'; }
-  else if (p.ocr === 'unclear') { title = '⚠ القائمة غير واضحة'; sub = 'اضغط لمعرفة السبب'; }
-  else if (p.ocr === 'error') { title = 'تعذّرت القراءة'; sub = 'اضغط لإعادة المحاولة'; }
-  else { title = p.supplier || 'بيانات القائمة'; sub = [p.invoiceNo && `رقم ${p.invoiceNo}`, n && nItems(n)].filter(Boolean).join(' • ') || 'لا توجد بيانات'; }
-  const notes = [];
-  if (p.ocr === 'unclear') notes.push(`<div class="vnote bad">${esc(p.ocrNote)}<button class="btn primary" data-v="retake">إعادة التصوير</button></div>`);
-  if (p.ocr === 'error') notes.push(`<div class="vnote warn">${esc(p.ocrNote)}</div>`);
-  if (p.ocr === 'done' && p.ocrNote) notes.push(`<div class="vnote warn">${esc(p.ocrNote)}</div>`);
-  const meta = [
-    ['المذخر', p.supplier], ['رقم القائمة', p.invoiceNo], ['تاريخ القائمة', p.invoiceDate], ['المجموع', p.total],
-  ].filter(([, v]) => v).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
-  const hl = vHighlight ? matKey(vHighlight) : '';
-  const rows = (p.items || []).map(it => `<tr${hl && matKey(it.name) === hl ? ' style="background:#fbead8"' : ''}><td class="n">${esc(it.name)}</td><td class="q">${esc(it.quantity)}</td><td>${esc(it.bonus)}</td></tr>`).join('');
-  el.innerHTML = `<button class="vsum" data-v="toggle"><div class="vs"><b>${esc(title)}</b><span>${esc(sub)}</span></div>
-      <svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
-    <div class="vbody">
-      ${notes.join('')}
-      ${meta ? `<dl class="vmeta">${meta}</dl>` : ''}
-      ${rows ? `<table class="vitems"><thead><tr><th>المادة</th><th>الكمية</th><th>بونص</th></tr></thead><tbody>${rows}</tbody></table>` : ''}
-      <div class="vact"><button class="btn" data-v="edit">تعديل البيانات</button><button class="btn" data-v="reread">إعادة القراءة</button></div>
-    </div>`;
-  el.querySelectorAll('[data-v]').forEach(b => b.onclick = () => vAction(b.dataset.v, p));
-}
-
-async function vAction(a, p) {
-  if (a === 'toggle') { vDataOpen = !vDataOpen; $('#vData').classList.toggle('open', vDataOpen); return; }
-  if (a === 'retake') return openScanner(p.date, p.id);
-  if (a === 'edit') return openEditSheet(p);
-  if (a === 'reread') {
-    const fresh = await idb.get('photos', p.id); if (!fresh) return;
-    fresh.ocr = 'queued'; fresh.ocrNote = '';
-    await commit(fresh);
-    ocrBlocked = null; ocrPausedUntil = 0;
-    const key = window.__sfMockOcr ? 'mock' : await getApiKey();
-    if (!key) openKeySheet(); else toast('ستتم قراءة القائمة من جديد');
-    refreshViewerData(); refreshPage(); ocrLoop(); sync();
-  }
-}
-
-function openEditSheet(p) {
-  const rowHTML = (it = {}) => `<div class="eitem"><input class="nm" placeholder="اسم المادة" value="${esc(it.name)}">
-    <input inputmode="decimal" placeholder="الكمية" value="${esc(it.quantity)}"><input inputmode="decimal" placeholder="بونص" value="${esc(it.bonus)}">
-    <button class="x" type="button" aria-label="حذف">×</button></div>`;
-  openSheet(`<h3>تعديل بيانات القائمة</h3>
-    <label>اسم المذخر<input id="edSup" value="${esc(p.supplier)}"></label>
-    <div class="row" style="margin-top:0">
-      <label>رقم القائمة<input id="edNo" dir="ltr" value="${esc(p.invoiceNo)}"></label>
-      <label>تاريخ القائمة<input id="edDate" dir="ltr" value="${esc(p.invoiceDate)}"></label>
-    </div>
-    <div class="ehead"><span>المادة</span><span>الكمية</span><span>بونص</span><span></span></div>
-    <div class="edit-items" id="edItems">${(p.items || []).map(rowHTML).join('')}</div>
-    <button class="btn" id="edAdd" style="margin-top:8px;width:100%">+ إضافة مادة</button>
-    <div class="row"><button class="btn" data-no>إلغاء</button><button class="btn primary" data-ok>حفظ</button></div>`, b => {
-    const box = b.querySelector('#edItems');
-    box.addEventListener('click', e => { if (e.target.classList.contains('x')) e.target.parentElement.remove(); });
-    b.querySelector('#edAdd').onclick = () => { box.insertAdjacentHTML('beforeend', rowHTML()); box.lastElementChild.querySelector('input').focus(); };
-    b.querySelector('[data-no]').onclick = () => closeSheet();
-    b.querySelector('[data-ok]').onclick = async () => {
-      const fresh = await idb.get('photos', p.id); if (!fresh) return closeSheet();
-      const old = new Map((fresh.items || []).map(i => [i.name, i]));
-      fresh.supplier = b.querySelector('#edSup').value.trim();
-      fresh.invoiceNo = toLatinDigits(b.querySelector('#edNo').value.trim());
-      fresh.invoiceDate = b.querySelector('#edDate').value.trim();
-      fresh.items = [...box.children].map(r => {
-        const [n, q, bo] = r.querySelectorAll('input');
-        const name = n.value.trim();
-        return { ...(old.get(name) || { price: '', expiry: '' }), name, quantity: toLatinDigits(q.value.trim()), bonus: toLatinDigits(bo.value.trim()) };
-      }).filter(i => i.name);
-      fresh.ocr = 'done'; fresh.ocrNote = '';
-      await commit(fresh);
-      closeSheet(() => { toast('تم حفظ البيانات'); refreshViewerData(); refreshPage(); sync(); });
-    };
-  });
+  if (p && p.ver !== cur.ver) showViewerItem();
 }
 
 $('#vClose').onclick = () => back(1);
@@ -1032,6 +788,7 @@ $('#vImg').addEventListener('dblclick', () => $('#vStage').classList.toggle('zoo
 $('#vShare').onclick = async () => {
   const p = vItems[vIndex]; if (!p) return;
   const blob = p.full || (await getFull(p).catch(() => null)) || p.thumb;
+  if (!blob) return;
   const file = new File([blob], `قائمة-${p.date}.jpg`, { type: 'image/jpeg' });
   if (navigator.canShare?.({ files: [file] })) {
     try { await navigator.share({ files: [file], title: `قائمة ${fmtDate(p.date)}` }); } catch { /* أُلغيت */ }
@@ -1047,9 +804,8 @@ $('#vDelete').onclick = async () => {
   const fresh = await idb.get('photos', p.id);
   if (fresh) {
     if (!cloudEnabled) await removePhoto(p.id);
-    else { Object.assign(fresh, { deleted: 1, full: null, orig: null, items: [] }); await commit(fresh); }
+    else { Object.assign(fresh, { deleted: 1, full: null, orig: null, thumb: null }); await commit(fresh); }
   }
-  matCache = null;
   vItems.splice(vIndex, 1);
   toast('تم الحذف');
   if (!vItems.length) back(1); else { vIndex = Math.min(vIndex, vItems.length - 1); showViewerItem(); }
@@ -1086,9 +842,12 @@ $('#vCrop').onclick = () => { const p = vItems[vIndex]; if (p) openCrop(p); };
 const crop = { rec: null, quad: null, rot: 0, url: null, w: 0, h: 0, handles: [] };
 async function openCrop(p) {
   const rec = await idb.get('photos', p.id);
-  if (!rec?.orig) return toast('الصورة الأصلية غير موجودة على هذا الهاتف، يمكنك إعادة التصوير');
-  crop.rec = rec; crop.rot = rec.rot || 0;
-  crop.url = URL.createObjectURL(rec.orig);
+  if (!rec) return;
+  // المصدر دائماً الصورة الأصلية (إذا عُدّلت سابقاً نبدأ من الأصل لا من النسخة المعدلة)
+  const source = rec.orig || rec.full || await getFull(rec).catch(() => null);
+  if (!source) return toast('الصورة الكاملة تحتاج إنترنت لتحميلها أولاً');
+  crop.rec = rec; crop.src = source; crop.rot = rec.rot || 0;
+  crop.url = URL.createObjectURL(source);
   const img = $('#cropImg');
   img.src = crop.url;
   await img.decode().catch(() => {});
@@ -1141,14 +900,24 @@ $('#cropApply').onclick = async () => {
   const btn = $('#cropApply'); btn.disabled = true; btn.textContent = 'جاري…';
   try {
     const quad = orderQuad(crop.quad);
-    const r = await scanImage(crop.rec.orig, { quad, rot: crop.rot, keepOrig: false });
+    const isFull = !crop.rot && quad.every((q, i) => Math.hypot(q.x - fullQuad()[i].x, q.y - fullQuad()[i].y) < 2);
     const fresh = await idb.get('photos', crop.rec.id);
+    let msg = 'تم تعديل الصورة';
     if (fresh) {
-      Object.assign(fresh, { full: r.full, thumb: r.thumb, quad: r.quad, rot: r.rot, ver: (fresh.ver || 0) + 1, fullDirty: 1 });
-      if (fresh.ocr === 'unclear' || fresh.ocr === 'error') { fresh.ocr = 'queued'; fresh.ocrNote = ''; }
+      const original = fresh.orig || crop.src;
+      if (isFull) {
+        // رجوع للصورة الأصلية كما التُقطت
+        Object.assign(fresh, { full: original, orig: null, quad: null, rot: 0, thumb: null });
+        msg = 'رجعت الصورة الأصلية';
+      } else {
+        const r = await scanImage('straighten', original, { quad, rot: crop.rot });
+        Object.assign(fresh, { full: r.full, orig: original, thumb: r.thumb, quad: r.quad, rot: r.rot });
+      }
+      Object.assign(fresh, { ver: (fresh.ver || 0) + 1, fullDirty: 1 });
       await commit(fresh);
+      if (isFull) prepareVariants(fresh.id, fresh.ver, original);
     }
-    back(1, () => { toast('تم تعديل الصورة'); showViewerItem(); refreshPage(); ocrLoop(); sync(); });
+    back(1, () => { toast(msg); showViewerItem(); refreshPage(); sync(); });
   } catch (e) {
     console.error(e); toast('تعذّر تعديل الصورة');
   } finally { btn.disabled = false; btn.textContent = 'تطبيق'; }
@@ -1181,7 +950,6 @@ $('#loginForm').addEventListener('submit', async e => {
 
 $('#backBtn').onclick = () => back(1);
 $('#menuBtn').onclick = openMenu;
-document.querySelectorAll('.tab').forEach(t => t.onclick = () => setRoot(t.dataset.tab));
 $('#tabCam').onclick = () => { const d = todayISO(); openDay(d); openScanner(d); };
 $('#dayFab').onclick = () => { const tp = topPage(); if (tp?.type === 'day') openScanner(tp.date); };
 
@@ -1231,15 +999,10 @@ $('#searchDate').addEventListener('change', e => {
   openDay(e.target.value);
 });
 
-let matTimer;
-$('#matQuery').addEventListener('input', () => { clearTimeout(matTimer); matTimer = setTimeout(renderMaterials, 120); });
-$('#matYear').addEventListener('change', renderMaterials);
-$('#matMonth').addEventListener('change', renderMaterials);
-
-window.addEventListener('online', () => { ocrPausedUntil = 0; updateStatus(); sync(); ocrLoop(); refreshPage(); });
+window.addEventListener('online', () => { updateStatus(); sync(); refreshPage(); });
 window.addEventListener('offline', () => { updateStatus(); refreshPage(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { sync(); ocrLoop(); } });
-setInterval(() => { sync(); ocrLoop(); }, 45_000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
+setInterval(sync, 45_000);
 
 /* =========================================================
    البدء
@@ -1250,7 +1013,6 @@ async function startApp() {
   setRoot('home');
   updateStatus();
   sync();
-  ocrLoop();
 }
 
 (async function boot() {
