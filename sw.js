@@ -1,45 +1,40 @@
-// يجعل البرنامج يفتح فوراً وبدون إنترنت
-const VERSION = 'v1';
+// Caches the app shell so it opens instantly and works offline.
+// Bump VERSION after changing any file so phones pick up the update.
+const VERSION = 'v5';
 const SHELL = [
-  './', 'index.html', 'styles.css', 'app.js', 'sha256.js', 'firebase-config.js',
-  'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png',
+  './', 'index.html', 'styles.css', 'app.js', 'firebase-config.js', 'manifest.webmanifest',
+  'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
-const FB_HOST = 'www.gstatic.com';
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open('shell-' + VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(keys => Promise.all(
-    keys.filter(k => k.startsWith('shell-') && k !== 'shell-' + VERSION).map(k => caches.delete(k))
-  )).then(() => self.clients.claim()));
+  e.waitUntil(
+    caches.keys()
+      .then(keys => Promise.all(keys.filter(k => k !== VERSION).map(k => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
 });
 
 self.addEventListener('fetch', e => {
-  const req = e.request;
-  if (req.method !== 'GET') return;
-  const url = new URL(req.url);
+  const url = new URL(e.request.url);
+  if (e.request.method !== 'GET') return;
+  // Firestore traffic is handled by the Firebase SDK itself.
+  if (url.hostname.endsWith('googleapis.com')) return;
 
-  // ملفات Firebase: من الذاكرة أولاً (لا تتغير لأنها مرقّمة بالإصدار)
-  if (url.host === FB_HOST && url.pathname.startsWith('/firebasejs/')) {
-    e.respondWith(caches.open('firebase-lib').then(async c => {
-      const hit = await c.match(req);
-      if (hit) return hit;
-      const res = await fetch(req);
-      if (res.ok) c.put(req, res.clone());
-      return res;
-    }));
-    return;
-  }
+  const isOwn = url.origin === location.origin;
+  const isSdk = url.hostname === 'www.gstatic.com' && url.pathname.startsWith('/firebasejs/');
+  if (!isOwn && !isSdk) return;
 
-  // ملفات البرنامج: تُعرض فوراً من الذاكرة وتُحدَّث بالخلفية
-  if (url.origin === self.location.origin) {
-    e.respondWith(caches.open('shell-' + VERSION).then(async c => {
-      const hit = await c.match(req, { ignoreSearch: true });
-      const net = fetch(req).then(res => { if (res.ok) c.put(req, res.clone()); return res; }).catch(() => null);
-      if (hit) { e.waitUntil(net); return hit; }
-      return (await net) || (req.mode === 'navigate' ? c.match('index.html') : Response.error());
-    }));
-  }
+  // Network first (fresh updates), cache fallback (offline).
+  e.respondWith(
+    fetch(e.request)
+      .then(res => {
+        if (res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(e.request, copy)); }
+        return res;
+      })
+      .catch(() => caches.match(e.request, { ignoreSearch: true }).then(r => r || caches.match('index.html')))
+  );
 });

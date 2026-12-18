@@ -1,824 +1,653 @@
-import { sha256hex } from './sha256.js';
-import { firebaseConfig } from './firebase-config.js';
+(() => {
+'use strict';
+// Classic script (not an ES module) so the app also opens by double-clicking index.html (file://).
+// firebase-config.js may define either `window.firebaseConfig = {...}` or, pasted straight
+// from the Firebase console, `const firebaseConfig = {...}` (a global lexical binding).
+const FB_CONFIG = window.firebaseConfig ||
+  (typeof firebaseConfig !== 'undefined' ? firebaseConfig : null); // eslint-disable-line no-undef
+const SDK = 'https://www.gstatic.com/firebasejs/10.12.2/';
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
-/* =========================================================
-   أدوات عامة
-   ========================================================= */
-const $ = s => document.querySelector(s);
-const MONTHS = ['كانون الثاني', 'شباط', 'آذار', 'نيسان', 'أيار', 'حزيران',
-  'تموز', 'آب', 'أيلول', 'تشرين الأول', 'تشرين الثاني', 'كانون الأول'];
-const WEEKDAYS = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
-const pad = n => String(n).padStart(2, '0');
-const isoOf = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-const todayISO = () => isoOf(new Date());
-const toLatinDigits = s => String(s)
-  .replace(/[٠-٩]/g, d => d.charCodeAt(0) - 0x0660)
-  .replace(/[۰-۹]/g, d => d.charCodeAt(0) - 0x06F0);
-const fmtDate = iso => { const [y, m, d] = iso.split('-'); return `${+d}/${+m}/${y}`; };
-const weekday = iso => { const [y, m, d] = iso.split('-').map(Number); return WEEKDAYS[new Date(y, m - 1, d).getDay()]; };
-const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+// ------------------------------------------------------------------
+//  Helpers
+// ------------------------------------------------------------------
+const AR_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+const FA_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
+function toLatinDigits(s) {
+  return String(s ?? '').replace(/[٠-٩۰-۹]/g, d => {
+    const i = AR_DIGITS.indexOf(d);
+    return String(i >= 0 ? i : FA_DIGITS.indexOf(d));
+  });
+}
+// Normalises Arabic text for search: hamza forms, taa marbuta, alef maqsura, diacritics.
+function norm(s) {
+  return toLatinDigits(s)
+    .toLowerCase()
+    .replace(/[ً-ٰٟـ]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+const digitsOnly = s => toLatinDigits(s).replace(/\D/g, '');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// Stable colour (hue 0–359) per name, so each rep/company always keeps its own colour.
+function hueOf(s) {
+  let h = 0;
+  for (const ch of norm(s)) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return h % 360;
+}
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
 
-function parseUserDate(text) {
-  const t = toLatinDigits(text).trim();
-  let m = t.match(/^(\d{1,2})\s*[\/\-.\s]\s*(\d{1,2})\s*[\/\-.\s]\s*(\d{2,4})$/);
-  let d, mo, y;
-  if (m) { d = +m[1]; mo = +m[2]; y = +m[3]; }
-  else if ((m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/))) { y = +m[1]; mo = +m[2]; d = +m[3]; }
-  else return null;
-  if (y < 100) y += 2000;
-  const dt = new Date(y, mo - 1, d);
-  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
-  return isoOf(dt);
+function getCountryCode() { return localStorage.getItem('countryCode') || '964'; }
+
+// Converts a stored number to international digits for WhatsApp (wa.me needs no + or leading 0).
+function toIntl(phone) {
+  const raw = toLatinDigits(phone).trim();
+  let d = digitsOnly(raw);
+  const cc = getCountryCode();
+  if (raw.startsWith('+')) return d;
+  if (d.startsWith('00')) return d.slice(2);
+  if (d.startsWith(cc) && d.length > 10) return d;
+  if (d.startsWith('0')) d = d.slice(1);
+  return cc + d;
+}
+function cleanTel(phone) {
+  const raw = toLatinDigits(phone).trim();
+  return (raw.startsWith('+') ? '+' : '') + digitsOnly(raw);
+}
+function prettyPhone(phone) {
+  const d = digitsOnly(phone);
+  if (/^07\d{9}$/.test(d)) return `${d.slice(0, 4)} ${d.slice(4, 7)} ${d.slice(7)}`;
+  return toLatinDigits(phone).trim();
 }
 
 let toastTimer;
 function toast(msg, ms = 2200) {
-  const el = $('#toast');
-  el.textContent = msg; el.hidden = false;
+  const t = $('#toast');
+  t.textContent = msg;
+  t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, ms);
+  toastTimer = setTimeout(() => (t.hidden = true), ms);
 }
 
-const blobToDataURL = b => new Promise((res, rej) => {
-  const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(b);
-});
-const dataURLToBlob = async u => (await fetch(u)).blob();
-
-/* =========================================================
-   قاعدة البيانات على الهاتف (IndexedDB) — سريعة وتعمل بدون إنترنت
-   ========================================================= */
-let dbPromise;
-function openDB() {
-  if (!dbPromise) dbPromise = new Promise((res, rej) => {
-    const r = indexedDB.open('sales-archive', 1);
-    r.onupgradeneeded = () => {
-      const d = r.result;
-      d.createObjectStore('users', { keyPath: 'uid' });
-      const p = d.createObjectStore('photos', { keyPath: 'id' });
-      p.createIndex('ym', ['uid', 'ym']);
-      p.createIndex('date', ['uid', 'date']);
-      p.createIndex('pending', ['uid', 'pending']);
-    };
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
-  return dbPromise;
-}
-const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-async function os(name, mode = 'readonly') { return (await openDB()).transaction(name, mode).objectStore(name); }
-const idb = {
-  get: async (s, k) => req((await os(s)).get(k)),
-  byIndex: async (s, i, q) => req((await os(s)).index(i).getAll(q)),
-  async put(s, ...vals) {
-    const d = await openDB();
-    return new Promise((res, rej) => {
-      const t = d.transaction(s, 'readwrite');
-      vals.forEach(v => t.objectStore(s).put(v));
-      t.oncomplete = () => res(); t.onerror = t.onabort = () => rej(t.error);
-    });
-  },
-  async del(s, k) {
-    const d = await openDB();
-    return new Promise((res, rej) => {
-      const t = d.transaction(s, 'readwrite');
-      t.objectStore(s).delete(k);
-      t.oncomplete = () => res(); t.onerror = t.onabort = () => rej(t.error);
-    });
-  },
-};
-
-/* =========================================================
-   السحابة (Firebase Firestore) — نسخة على الإنترنت
-   ========================================================= */
-const FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
-let cloud = null;          // { db, fs }
-let cloudLoading = null;
-const cloudEnabled = !!(firebaseConfig && firebaseConfig.apiKey);
-
-function initCloud() {
-  if (!cloudEnabled) return Promise.resolve(null);
-  if (cloud) return Promise.resolve(cloud);
-  if (!navigator.onLine) return Promise.resolve(null);
-  if (!cloudLoading) cloudLoading = (async () => {
-    try {
-      const [a, au, fs] = await Promise.all([
-        import(FB + 'firebase-app.js'), import(FB + 'firebase-auth.js'), import(FB + 'firebase-firestore.js')]);
-      const app = a.getApps().length ? a.getApp() : a.initializeApp(firebaseConfig);
-      const auth = au.getAuth(app);
-      if (!auth.currentUser) await au.signInAnonymously(auth);
-      cloud = { db: fs.getFirestore(app), fs };
-      return cloud;
-    } catch (e) {
-      console.warn('cloud init failed', e);
-      return null;
-    } finally { cloudLoading = null; }
-  })();
-  return cloudLoading;
+// ------------------------------------------------------------------
+//  Storage: cloud (Firebase Firestore) or local (demo mode)
+// ------------------------------------------------------------------
+function createLocalStore(email) {
+  const key = 'reps:' + email;
+  let listener = null;
+  const read = () => { try { return JSON.parse(localStorage.getItem(key)) || []; } catch { return []; } };
+  const write = list => { localStorage.setItem(key, JSON.stringify(list)); listener?.(list); };
+  return {
+    mode: 'local',
+    subscribe(cb) { listener = cb; cb(read()); return () => (listener = null); },
+    async save(rep) { const list = read().filter(r => r.id !== rep.id); list.push(rep); write(list); },
+    async remove(id) { write(read().filter(r => r.id !== id)); },
+  };
 }
 
-const cDoc = (...path) => cloud.fs.doc(cloud.db, ...path);
-const cloudApi = {
-  async getUser(uid) { const s = await cloud.fs.getDoc(cDoc('users', uid)); return s.exists() ? s.data() : null; },
-  async putUser(u) {
-    await cloud.fs.setDoc(cDoc('users', u.uid), { name: u.name, email: u.email, phone: u.phone, createdAt: u.createdAt }, { merge: true });
-  },
-  async putPhoto(p) {
-    if (p.full) await cloud.fs.setDoc(cDoc('users', p.uid, 'images', p.id), { data: await blobToDataURL(p.full) });
-    await cloud.fs.setDoc(cDoc('users', p.uid, 'photos', p.id), {
-      date: p.date, ym: p.ym, createdAt: p.createdAt, note: p.note || '',
-      thumb: await blobToDataURL(p.thumb),
-    });
-  },
-  async deletePhoto(p) {
-    await cloud.fs.deleteDoc(cDoc('users', p.uid, 'photos', p.id));
-    await cloud.fs.deleteDoc(cDoc('users', p.uid, 'images', p.id));
-  },
-  async listMonth(uid, ym) {
-    const { collection, query, where, getDocs } = cloud.fs;
-    const s = await getDocs(query(collection(cloud.db, 'users', uid, 'photos'), where('ym', '==', ym)));
-    return s.docs.map(d => ({ id: d.id, ...d.data() }));
-  },
-  async listAll(uid) {
-    const { collection, getDocs } = cloud.fs;
-    const s = await getDocs(collection(cloud.db, 'users', uid, 'photos'));
-    return s.docs.map(d => ({ id: d.id, ...d.data() }));
-  },
-  async getFull(uid, id) {
-    const s = await cloud.fs.getDoc(cDoc('users', uid, 'images', id));
-    return s.exists() ? dataURLToBlob(s.data().data) : null;
-  },
-};
-
-/* =========================================================
-   الحساب: الاسم + الإيميل + الهاتف
-   ========================================================= */
-const normName = s => s.trim().replace(/\s+/g, ' ').toLowerCase();
-const normEmail = s => toLatinDigits(s).trim().toLowerCase();
-function phoneKey(s) {
-  const digits = toLatinDigits(s).replace(/\D/g, '');
-  return digits.length > 9 ? digits.slice(-9) : digits;   // 07701234567 و +9647701234567 نفس الحساب
-}
-const makeUid = (email, phone) => sha256hex(`sales-archive|${normEmail(email)}|${phoneKey(phone)}`).slice(0, 40);
-
-let user = null;
-
-async function login(name, email, phone) {
-  const uid = makeUid(email, phone);
-  let u = await idb.get('users', uid);
-  if (!u && cloudEnabled) {
-    const c = await initCloud();
-    if (c) {
-      const remote = await cloudApi.getUser(uid);
-      if (remote) u = { uid, ...remote, synced: 1 };
-    }
-  }
-  if (u) {
-    if (normName(u.name) !== normName(name)) throw new Error('الاسم لا يطابق الاسم المسجّل بهذا الإيميل والرقم.');
-    await idb.put('users', u);
-  } else {
-    u = { uid, name: name.trim(), email: normEmail(email), phone: toLatinDigits(phone).trim(), createdAt: Date.now(), synced: 0 };
-    await idb.put('users', u);
-  }
-  localStorage.setItem('sales-archive-session', uid);
-  return u;
-}
-
-/* =========================================================
-   معالجة الصور: تصغير وضغط (سرعة + مساحة أقل) مع بقاء الكتابة واضحة
-   ========================================================= */
-async function loadImage(file) {
-  if ('createImageBitmap' in window) {
-    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch { /* fallback */ }
-  }
-  const url = URL.createObjectURL(file);
-  try {
-    return await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
-  } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
-}
-function encode(src, max, q) {
-  const w = src.width, h = src.height, s = Math.min(1, max / Math.max(w, h));
-  const c = document.createElement('canvas');
-  c.width = Math.round(w * s); c.height = Math.round(h * s);
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
-  ctx.drawImage(src, 0, 0, c.width, c.height);
-  return new Promise(r => c.toBlob(r, 'image/jpeg', q));
-}
-async function processImage(file) {
-  const img = await loadImage(file);
-  let max = 2000, q = 0.75;
-  let full = await encode(img, max, q);
-  // حد Firestore للمستند الواحد 1MB، فنبقي الصورة تحت ~680KB
-  while (full.size > 680_000 && max > 1000) {
-    if (q > 0.55) q -= 0.08; else max -= 250;
-    full = await encode(img, max, q);
-  }
-  const thumb = await encode(img, 360, 0.6);
-  img.close?.();
-  return { full, thumb };
-}
-
-/* =========================================================
-   الصور
-   ========================================================= */
-async function addPhotos(files, date) {
-  if (!files.length) return;
-  const n = files.length;
-  toast(n > 1 ? `جاري حفظ ${n} صور…` : 'جاري الحفظ…', 60000);
-  let base = Date.now();
-  for (const f of files) {
-    try {
-      const { full, thumb } = await processImage(f);
-      await idb.put('photos', {
-        id: newId(), uid: user.uid, date, ym: date.slice(0, 7),
-        createdAt: base++, note: '', full, thumb, pending: 1, deleted: 0,
-      });
-    } catch (e) {
-      console.error(e);
-      toast('تعذر قراءة إحدى الصور');
-    }
-  }
-  toast(n > 1 ? `تم حفظ ${n} صور بتاريخ ${fmtDate(date)}` : `تم الحفظ بتاريخ ${fmtDate(date)}`);
-  state.year = +date.slice(0, 4);
-  state.month = +date.slice(5, 7);
-  state.day = null;
-  await render();
-  sync();
-}
-
-async function photosOfMonth(year, month) {
-  const all = await idb.byIndex('photos', 'ym', [user.uid, `${year}-${pad(month)}`]);
-  return all.filter(p => !p.deleted);
-}
-async function yearCounts(year) {
-  const all = await idb.byIndex('photos', 'ym',
-    IDBKeyRange.bound([user.uid, `${year}-01`], [user.uid, `${year}-12`]));
-  const c = Array(13).fill(0);
-  for (const p of all) if (!p.deleted) c[+p.ym.slice(5, 7)]++;
-  return c;
-}
-
-/* دمج ما في السحابة لشهر معيّن مع الهاتف (مرة واحدة لكل شهر في كل تشغيل) */
-const pulled = new Set();
-async function pullMonth(ym, force = false) {
-  if (!cloudEnabled || (!force && pulled.has(ym))) return false;
-  const c = await initCloud(); if (!c) return false;
-  let remote;
-  try { remote = await cloudApi.listMonth(user.uid, ym); } catch (e) { console.warn(e); return false; }
-  pulled.add(ym);
-  return mergeRemote(remote, ym);
-}
-async function mergeRemote(remote, ym) {
-  const local = ym
-    ? await idb.byIndex('photos', 'ym', [user.uid, ym])
-    : await idb.byIndex('photos', 'ym', IDBKeyRange.bound([user.uid, ''], [user.uid, '\uffff']));
-  const localById = new Map(local.map(p => [p.id, p]));
-  const remoteIds = new Set();
-  const toPut = [];
-  for (const r of remote) {
-    remoteIds.add(r.id);
-    const l = localById.get(r.id);
-    if (l && l.pending) continue;                       // تعديل محلي لم يُرفع بعد — المحلي أحدث
-    if (l && l.date === r.date) continue;               // موجود ومطابق
-    toPut.push({
-      id: r.id, uid: user.uid, date: r.date, ym: r.ym, createdAt: r.createdAt, note: r.note || '',
-      thumb: await dataURLToBlob(r.thumb), full: l ? l.full : null, pending: 0, deleted: 0,
-    });
-  }
-  if (toPut.length) await idb.put('photos', ...toPut);
-  // حُذفت من جهاز آخر
-  let removed = 0;
-  for (const l of local) {
-    if (!l.pending && !remoteIds.has(l.id)) { await idb.del('photos', l.id); removed++; }
-  }
-  return toPut.length > 0 || removed > 0;
-}
-
-async function getFull(p) {
-  if (p.full) return p.full;
-  const c = await initCloud(); if (!c) return null;
-  const full = await cloudApi.getFull(p.uid, p.id);
-  if (full) {
-    const fresh = await idb.get('photos', p.id);
-    if (fresh) { fresh.full = full; await idb.put('photos', fresh); }
-    p.full = full;
-  }
-  return full;
-}
-
-/* =========================================================
-   المزامنة: رفع كل ما لم يُرفع بعد
-   ========================================================= */
-let syncing = false, syncAgain = false, syncError = false;
-async function sync() {
-  if (!user) return;
-  if (syncing) { syncAgain = true; return; }
-  syncing = true;
-  try {
-    if (!cloudEnabled || !navigator.onLine) return;
-    const c = await initCloud();
-    if (!c) { syncError = true; return; }
-    syncError = false;
-    if (!user.synced) {
-      await cloudApi.putUser(user);
-      user.synced = 1; await idb.put('users', user);
-    }
-    const pend = await idb.byIndex('photos', 'pending', [user.uid, 1]);
-    pend.sort((a, b) => a.createdAt - b.createdAt);
-    for (const p of pend) {
-      updateStatus(pend.length);
-      try {
-        if (p.deleted) { await cloudApi.deletePhoto(p); await idb.del('photos', p.id); }
-        else {
-          await cloudApi.putPhoto(p);
-          const fresh = await idb.get('photos', p.id);
-          // لا نلغي علامة الرفع إذا تغيّرت الصورة أثناء الرفع
-          if (fresh && fresh.date === p.date && !fresh.deleted) { fresh.pending = 0; await idb.put('photos', fresh); }
-        }
-      } catch (e) { console.warn('sync item failed', e); syncError = true; break; }
-    }
-    if (!syncError) refreshPendingBadges();
-  } catch (e) {
-    console.warn(e); syncError = true;
-  } finally {
-    syncing = false;
-    updateStatus();
-    if (syncAgain) { syncAgain = false; sync(); }
-  }
-}
-
-async function pendingCount() {
-  if (!user) return 0;
-  return (await idb.byIndex('photos', 'pending', [user.uid, 1])).length;
-}
-async function updateStatus(n) {
-  const el = $('#syncStatus');
-  if (n === undefined) n = await pendingCount();
-  el.className = 'sync';
-  if (!cloudEnabled) { el.textContent = 'محفوظ على الهاتف'; el.classList.add('off'); return; }
-  if (!navigator.onLine) { el.textContent = n ? `بدون إنترنت • ${n} بانتظار الرفع` : 'بدون إنترنت • محفوظ على الهاتف'; el.classList.add('off'); return; }
-  if (syncing && n) { el.textContent = `جاري الرفع… (${n})`; el.classList.add('pending'); return; }
-  if (syncError) { el.textContent = n ? `تعذّر الرفع • ${n} محفوظة على الهاتف` : 'تعذّر الاتصال بالسحابة'; el.classList.add('err'); return; }
-  if (n) { el.textContent = `${n} بانتظار الرفع`; el.classList.add('pending'); return; }
-  el.textContent = 'محفوظ على الهاتف والسحابة';
-}
-function refreshPendingBadges() {
-  // إزالة نقطة "بانتظار الرفع" من الصور المعروضة بدون إعادة رسم كاملة
-  idb.byIndex('photos', 'pending', [user.uid, 1]).then(list => {
-    const ids = new Set(list.map(p => p.id));
-    document.querySelectorAll('.thumb.pending').forEach(t => { if (!ids.has(t.dataset.id)) t.classList.remove('pending'); });
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error('failed to load ' + src));
+    document.head.appendChild(s);
   });
 }
 
-/* =========================================================
-   الواجهة
-   ========================================================= */
-const state = { year: new Date().getFullYear(), month: new Date().getMonth() + 1, day: null, items: [] };
-let objectURLs = [];
-
-function show(screen) {
-  $('#login').hidden = screen !== 'login';
-  $('#app').hidden = screen !== 'app';
+async function createCloudStore(email, name) {
+  // Firebase "compat" SDK as plain scripts: works from file://, http(s), iPhone and Android.
+  await loadScript(SDK + 'firebase-app-compat.js');
+  await loadScript(SDK + 'firebase-firestore-compat.js');
+  const fb = window.firebase;
+  if (!fb.apps.length) fb.initializeApp(FB_CONFIG);
+  const db = fb.firestore();
+  // Offline cache: the list opens instantly and works without internet.
+  try { await db.enablePersistence({ synchronizeTabs: true }); } catch {}
+  const userDoc = db.collection('users').doc(email);
+  const col = userDoc.collection('reps');
+  userDoc.set({ name, email, lastLogin: fb.firestore.FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
+  return {
+    mode: 'cloud',
+    subscribe(cb, onErr) {
+      return col.onSnapshot(snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() }))), onErr);
+    },
+    save(rep) { const { id, ...data } = rep; return col.doc(id).set(data); },
+    remove(id) { return col.doc(id).delete(); },
+  };
 }
 
-async function render() {
-  $('#yearLabel').textContent = state.year;
-  await renderMonths();
-  await renderList();
+// ------------------------------------------------------------------
+//  State
+// ------------------------------------------------------------------
+const state = { user: null, store: null, reps: [], tab: 'reps', query: '' };
+
+function affiliations(rep) {
+  return [
+    ...(rep.companies || []).map(n => ({ name: n, kind: 'company' })),
+    ...(rep.warehouses || []).map(n => ({ name: n, kind: 'warehouse' })),
+  ];
 }
 
-async function renderMonths() {
-  const counts = await yearCounts(state.year);
-  const now = new Date();
-  const frag = document.createDocumentFragment();
-  for (let m = 1; m <= 12; m++) {
-    const b = document.createElement('button');
-    b.className = 'month';
-    if (m === state.month) b.classList.add('active');
-    if (state.year === now.getFullYear() && m === now.getMonth() + 1) b.classList.add('now');
-    b.innerHTML = `<b>${m}</b><small>${MONTHS[m - 1]}</small>${counts[m] ? `<span class="count">${counts[m]}</span>` : ''}`;
-    b.onclick = () => { state.month = m; state.day = null; renderMonthsActive(); renderList(); };
-    frag.append(b);
+// All companies/warehouses with how many reps cover each.
+function allAffiliations() {
+  const map = new Map();
+  for (const rep of state.reps) {
+    for (const a of affiliations(rep)) {
+      const k = a.kind + '|' + norm(a.name);
+      if (!map.has(k)) map.set(k, { name: a.name, kind: a.kind, reps: [] });
+      map.get(k).reps.push(rep);
+    }
   }
-  $('#months').replaceChildren(frag);
-}
-function renderMonthsActive() {
-  [...$('#months').children].forEach((b, i) => b.classList.toggle('active', i + 1 === state.month));
+  return [...map.values()].sort((a, b) => b.reps.length - a.reps.length || a.name.localeCompare(b.name, 'ar'));
 }
 
-let renderSeq = 0;
-async function renderList({ skipPull = false } = {}) {
-  const seq = ++renderSeq;
-  const { year, month, day } = state;
-  const ym = `${year}-${pad(month)}`;
-  $('#viewTitle').textContent = day ? `قوائم يوم ${fmtDate(day)}` : `${MONTHS[month - 1]} ${year}`;
-  $('#showMonthBtn').hidden = !day;
+// ------------------------------------------------------------------
+//  Rendering
+// ------------------------------------------------------------------
+const ICON_WA = '<svg viewBox="0 0 24 24"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38a9.9 9.9 0 0 0 4.74 1.21c5.46 0 9.91-4.45 9.91-9.91S17.5 2 12.04 2Zm5.8 14.13c-.25.7-1.43 1.33-1.99 1.41-.51.08-1.16.11-1.87-.12-.43-.14-.99-.32-1.7-.63-2.99-1.29-4.94-4.3-5.09-4.5-.15-.2-1.21-1.61-1.21-3.08s.77-2.18 1.04-2.48c.27-.3.6-.37.79-.37h.57c.18.01.43-.07.67.51.25.6.84 2.05.92 2.2.07.15.12.32.02.52-.1.2-.15.32-.3.5-.15.17-.31.38-.45.52-.15.15-.3.31-.13.6.17.3.77 1.27 1.65 2.06 1.13 1.01 2.09 1.32 2.38 1.47.3.15.47.12.64-.07.17-.2.74-.86.94-1.16.2-.3.4-.25.67-.15.27.1 1.73.82 2.02.96.3.15.5.22.57.35.08.12.08.71-.17 1.41Z"/></svg>';
+const ICON_TEL = '<svg viewBox="0 0 24 24"><path d="M6.62 10.79a15.15 15.15 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.02-.24c1.12.37 2.33.57 3.57.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1.02l-2.2 2.2Z"/></svg>';
+const ICON_EDIT = '<svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25ZM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83Z"/></svg>';
 
-  let items = await photosOfMonth(year, month);
-  if (day) items = items.filter(p => p.date === day);
-  if (seq !== renderSeq) return;
-  drawList(items);
+const ICON_DEL = '<svg viewBox="0 0 24 24"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12ZM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4Z"/></svg>';
 
-  // بعد الرسم السريع من الهاتف: نجلب أي صور من السحابة (مثلاً عند الدخول من جهاز جديد)
-  if (!skipPull) {
-    pullMonth(ym).then(changed => {
-      if (changed && seq === renderSeq) { renderMonths(); renderList({ skipPull: true }); }
-    });
+function repCard(rep, hits = []) {
+  const affs = affiliations(rep);
+  const hitKeys = new Set(hits.map(h => h.kind + '|' + norm(h.name)));
+  let badge = '';
+  if (hits.length) {
+    const others = affs.length - hits.length;
+    const what = hits[0].kind === 'warehouse' ? 'هذا المذخر' : 'هذه الشركة';
+    badge = others <= 0
+      ? `<span class="badge">مندوب على ${what} فقط</span>`
+      : `<span class="badge multi">على ${what} + ${others} ${others === 1 ? 'جهة أخرى' : others === 2 ? 'جهتين أخريين' : 'جهات أخرى'}</span>`;
   }
+  const chips = affs.map(a => {
+    const hit = hitKeys.has(a.kind + '|' + norm(a.name)) ? ' hit' : '';
+    return `<span class="chip${a.kind === 'warehouse' ? ' wh' : ''}${hit}" style="--h:${hueOf(a.name)}">${a.kind === 'warehouse' ? '🏬 ' : ''}${esc(a.name)}</span>`;
+  }).join('');
+  const initial = esc((rep.name || '?').trim().charAt(0));
+  const id = esc(rep.id);
+  return `
+    <article class="card" style="--h:${hueOf(rep.name)}">
+      <div class="card-top">
+        <div class="avatar">${initial}</div>
+        <div class="card-main">
+          <div class="card-name">${esc(rep.name)}</div>
+          ${badge}
+        </div>
+      </div>
+      ${chips ? `<div class="chips">${chips}</div>` : ''}
+      ${rep.notes ? `<div class="notes">${esc(rep.notes)}</div>` : ''}
+      <button class="phone-btn${rep.noWhatsapp ? ' no-wa' : ''}" data-call="${id}">
+        <span class="nums">
+          <span class="num">${esc(prettyPhone(rep.phone))}</span>
+          ${rep.waPhone && !rep.noWhatsapp ? `<span class="wa-sub">واتساب: <bdi dir="ltr">${esc(prettyPhone(rep.waPhone))}</bdi></span>` : ''}
+        </span>
+        <span class="icons">${rep.noWhatsapp ? '<span class="no-wa-pill">بدون واتساب</span>' : ICON_WA}${ICON_TEL}</span>
+      </button>
+      <div class="card-actions">
+        <button class="act edit" data-edit="${id}">${ICON_EDIT} تعديل</button>
+        <button class="act del" data-del="${id}">${ICON_DEL} حذف</button>
+      </div>
+    </article>`;
 }
 
-function drawList(items) {
-  objectURLs.forEach(u => URL.revokeObjectURL(u)); objectURLs = [];
-  state.items = items.slice().sort((a, b) => (b.date.localeCompare(a.date)) || (a.createdAt - b.createdAt));
+function emptyBox(icon, text) {
+  return `<div class="empty"><div class="big">${icon}</div>${text}</div>`;
+}
+
+function render() {
   const list = $('#list');
-  if (!state.items.length) {
-    list.innerHTML = `<div class="empty">
-      <svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4M9 12h7M9 16h5"/></svg>
-      <p>${state.day ? 'لا توجد قوائم بهذا التاريخ' : 'لا توجد قوائم في هذا الشهر'}</p></div>`;
+  const q = norm(state.query);
+  const sorted = [...state.reps].sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ar'));
+  const affs = allAffiliations();
+
+  $('#repsCount').textContent = state.reps.length ? `(${state.reps.length})` : '';
+  $('#compCount').textContent = affs.length ? `(${affs.length})` : '';
+  $$('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
+
+  if (!state.reps.length) {
+    list.innerHTML = emptyBox('📇', 'لا يوجد مندوبين بعد.<br>اضغط <b>إضافة مندوب</b> بالأسفل لإضافة أول مندوب.');
     return;
   }
-  const groups = new Map();
-  state.items.forEach((p, idx) => {
-    if (!groups.has(p.date)) groups.set(p.date, []);
-    groups.get(p.date).push([p, idx]);
-  });
-  const frag = document.createDocumentFragment();
-  for (const [date, arr] of groups) {
-    const sec = document.createElement('section');
-    sec.className = 'day';
-    sec.innerHTML = `<div class="day-head"><b>${weekday(date)} ${fmtDate(date)}</b><span>${arr.length} ${arr.length === 1 ? 'قائمة' : arr.length === 2 ? 'قائمتان' : 'قوائم'}</span></div>`;
-    const grid = document.createElement('div');
-    grid.className = 'thumbs';
-    arr.forEach(([p, idx], i) => {
-      const b = document.createElement('button');
-      b.className = 'thumb' + (p.pending && cloudEnabled ? ' pending' : '');
-      b.dataset.id = p.id;
-      const url = URL.createObjectURL(p.thumb); objectURLs.push(url);
-      b.innerHTML = `<img loading="lazy" decoding="async" alt="قائمة ${i + 1}" src="${url}"><span class="badge">${i + 1}</span>`;
-      b.onclick = () => openViewer(idx);
-      grid.append(b);
-    });
-    sec.append(grid);
-    frag.append(sec);
+
+  if (state.tab === 'companies') {
+    const rows = affs.filter(a => !q || norm(a.name).includes(q));
+    if (!rows.length) { list.innerHTML = emptyBox('🔍', 'لا توجد شركة أو مذخر بهذا الاسم'); return; }
+    const row = a => `
+      <div class="company-row" style="--h:${hueOf(a.name)}">
+        <button class="company-open" data-company="${esc(a.name)}">
+          <span class="kind-dot${a.kind === 'warehouse' ? ' wh' : ''}">${esc(a.name.trim().charAt(0))}</span>
+          <span class="cname">${esc(a.name)}</span>
+          <span class="count">${a.reps.length} ${a.reps.length === 1 ? 'مندوب' : 'مندوبين'}</span>
+        </button>
+        <button class="mini edit" data-rename="${esc(a.kind + '|' + a.name)}" aria-label="تعديل الاسم">${ICON_EDIT}</button>
+        <button class="mini del" data-delcomp="${esc(a.kind + '|' + a.name)}" aria-label="حذف">${ICON_DEL}</button>
+      </div>`;
+    const comps = rows.filter(a => a.kind === 'company');
+    const whs = rows.filter(a => a.kind === 'warehouse');
+    list.innerHTML =
+      (comps.length ? `<div class="section-label">الشركات</div><div class="company-group">${comps.map(row).join('')}</div>` : '') +
+      (whs.length ? `<div class="section-label">المذاخر</div><div class="company-group">${whs.map(row).join('')}</div>` : '');
+    return;
   }
-  list.replaceChildren(frag);
+
+  // Reps tab
+  if (!q) { list.innerHTML = sorted.map(r => repCard(r)).join(''); return; }
+
+  const qDigits = digitsOnly(state.query);
+  const results = [];
+  for (const rep of sorted) {
+    const hits = affiliations(rep).filter(a => norm(a.name).includes(q));
+    const other = norm(rep.name).includes(q) || norm(rep.notes || '').includes(q) ||
+      (qDigits.length >= 3 && (digitsOnly(rep.phone).includes(qDigits) || digitsOnly(rep.waPhone || '').includes(qDigits)));
+    if (hits.length || other) results.push({ rep, hits });
+  }
+  if (!results.length) { list.innerHTML = emptyBox('🔍', `لا توجد نتائج لـ "<b>${esc(state.query)}</b>"`); return; }
+
+  const exclusive = results.filter(r => r.hits.length && r.hits.length === affiliations(r.rep).length);
+  const shared = results.filter(r => r.hits.length && r.hits.length < affiliations(r.rep).length);
+  const byName = results.filter(r => !r.hits.length);
+  const section = (label, arr) => arr.length
+    ? `<div class="section-label">${label} (${arr.length})</div>${arr.map(r => repCard(r.rep, r.hits)).join('')}` : '';
+  list.innerHTML =
+    section('مندوبين على هذه الجهة فقط', exclusive) +
+    section('مندوبين على هذه الجهة وجهات أخرى', shared) +
+    section('نتائج حسب الاسم أو الرقم', byName);
 }
 
-/* ---------- البحث بالتاريخ ---------- */
-function goToDate(iso) {
-  state.year = +iso.slice(0, 4);
-  state.month = +iso.slice(5, 7);
-  state.day = iso;
-  render();
+// ------------------------------------------------------------------
+//  Chip input (companies / warehouses)
+// ------------------------------------------------------------------
+class ChipInput {
+  constructor(root) {
+    this.root = root;
+    this.kind = root.dataset.kind === 'warehouses' ? 'warehouse' : 'company';
+    this.values = [];
+    this.input = $('input', root);
+    this.chipsEl = $('.chips', root);
+    this.suggestEl = $('.suggest', root);
+    $('.chip-entry button', root).addEventListener('click', () => { this.addFromInput(); this.input.focus(); });
+    this.input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); this.addFromInput(); }
+    });
+    this.input.addEventListener('input', () => {
+      if (/[,،]/.test(this.input.value)) {
+        const parts = this.input.value.split(/[,،]/);
+        this.input.value = parts.pop();
+        parts.forEach(p => this.add(p));
+      }
+      this.renderSuggest();
+    });
+    this.chipsEl.addEventListener('click', e => {
+      const i = e.target.closest('[data-rm]')?.dataset.rm;
+      if (i != null) { this.values.splice(+i, 1); this.render(); }
+    });
+    this.suggestEl.addEventListener('click', e => {
+      const v = e.target.closest('[data-sug]')?.dataset.sug;
+      if (v) { this.add(v); this.input.value = ''; this.renderSuggest(); }
+    });
+  }
+  set(values) { this.values = [...(values || [])]; this.input.value = ''; this.render(); }
+  get() { this.addFromInput(); return [...this.values]; }
+  addFromInput() { if (this.input.value.trim()) { this.add(this.input.value); this.input.value = ''; this.renderSuggest(); } }
+  add(v) {
+    v = v.trim().replace(/\s+/g, ' ');
+    if (!v || this.values.some(x => norm(x) === norm(v))) return;
+    // Reuse the existing spelling so the same company is never stored twice.
+    const existing = allAffiliations().find(a => a.kind === this.kind && norm(a.name) === norm(v));
+    this.values.push(existing ? existing.name : v);
+    this.render();
+  }
+  render() {
+    const wh = this.kind === 'warehouse' ? ' wh' : '';
+    this.chipsEl.innerHTML = this.values
+      .map((v, i) => `<span class="chip${wh}" style="--h:${hueOf(v)}">${esc(v)}<button type="button" data-rm="${i}" aria-label="حذف">×</button></span>`)
+      .join('');
+    this.renderSuggest();
+  }
+  renderSuggest() {
+    const q = norm(this.input.value);
+    const taken = new Set(this.values.map(norm));
+    const sug = allAffiliations()
+      .filter(a => a.kind === this.kind && !taken.has(norm(a.name)) && (!q || norm(a.name).includes(q)))
+      .slice(0, 8);
+    this.suggestEl.innerHTML = sug.map(a => `<button type="button" data-sug="${esc(a.name)}">+ ${esc(a.name)}</button>`).join('');
+  }
 }
 
-/* ---------- سجل الرجوع: زر الرجوع في أندرويد يغلق النوافذ أولاً ---------- */
-let overlayDepth = 0, ignorePops = 0;
-function pushOverlay() { overlayDepth++; history.pushState({ overlay: overlayDepth }, ''); }
-function popOverlays(n) {
-  n = Math.min(n, overlayDepth);
-  if (n <= 0) return;
-  overlayDepth -= n; ignorePops++;
-  history.go(-n);
-}
-window.addEventListener('popstate', () => {
-  if (ignorePops) { ignorePops--; return; }
-  overlayDepth = Math.max(0, overlayDepth - 1);
-  if (!$('#sheet').hidden) closeSheet(true);
-  else if (!$('#viewer').hidden) closeViewer(true);
+// ------------------------------------------------------------------
+//  Sheets
+// ------------------------------------------------------------------
+function openSheet(el) { $('#toast').hidden = true; el.hidden = false; document.body.style.overflow = 'hidden'; }
+function closeSheet(el) { el.hidden = true; if (!$$('.sheet-wrap').some(s => !s.hidden)) document.body.style.overflow = ''; }
+$$('.sheet-wrap').forEach(w => w.addEventListener('click', e => { if (e.target.closest('[data-close]')) closeSheet(w); }));
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') $$('.sheet-wrap').filter(s => !s.hidden).forEach(closeSheet);
 });
 
-/* ---------- النافذة السفلية ---------- */
-function openSheet(html, bind) {
-  $('#sheetBody').innerHTML = html;
-  if ($('#sheet').hidden) { $('#sheet').hidden = false; pushOverlay(); }
-  bind?.($('#sheetBody'));
-}
-function closeSheet(noHistory = false) {
-  if ($('#sheet').hidden) return;
-  $('#sheet').hidden = true;
-  if (!noHistory) popOverlays(1);
-}
-$('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
+const companiesInput = new ChipInput($('.chips-input[data-kind="companies"]'));
+const warehousesInput = new ChipInput($('.chips-input[data-kind="warehouses"]'));
+let editingId = null;
 
-function confirmSheet(title, text, okLabel, danger = false) {
-  return new Promise(resolve => {
-    let done = false;
-    const finish = v => { if (!done) { done = true; resolve(v); } };
-    openSheet(`<h3>${title}</h3><p class="muted">${text}</p>
-      <div class="row"><button class="btn" data-no>إلغاء</button><button class="btn ${danger ? 'danger' : 'primary'}" data-ok>${okLabel}</button></div>`,
-      body => {
-        body.querySelector('[data-no]').onclick = () => { closeSheet(); finish(false); };
-        body.querySelector('[data-ok]').onclick = () => { closeSheet(); finish(true); };
-      });
-    const obs = new MutationObserver(() => { if ($('#sheet').hidden) { obs.disconnect(); finish(false); } });
-    obs.observe($('#sheet'), { attributes: true, attributeFilter: ['hidden'] });
-  });
+function openRepForm(rep = null) {
+  editingId = rep?.id || null;
+  $('#repSheetTitle').textContent = rep ? 'تعديل المندوب' : 'مندوب جديد';
+  $('#fName').value = rep?.name || '';
+  $('#fPhone').value = rep?.phone || '';
+  $('#fNotes').value = rep?.notes || '';
+  companiesInput.set(rep?.companies);
+  warehousesInput.set(rep?.warehouses);
+  $('#fWaPhone').value = rep?.waPhone || '';
+  setWaMode(rep?.noWhatsapp ? 'none' : rep?.waPhone ? 'other' : 'same');
+  $('#deleteRepBtn').hidden = !rep;
+  updatePhoneHint();
+  openSheet($('#repSheet'));
+  if (!rep) setTimeout(() => $('#fName').focus(), 300);
 }
 
-let addDate = null;
-function openAddSheet() {
-  openSheet(`<h3>إضافة قوائم</h3>
-    <label>تاريخ القوائم<input type="date" id="addDate" value="${todayISO()}"></label>
-    <div class="row">
-      <button class="btn primary" data-cam>التقاط صورة</button>
-      <button class="btn" data-gal>من المعرض</button>
-    </div>`, body => {
-    const d = body.querySelector('#addDate');
-    body.querySelector('[data-cam]').onclick = () => { addDate = d.value || todayISO(); closeSheet(); $('#camInput').click(); };
-    body.querySelector('[data-gal]').onclick = () => { addDate = d.value || todayISO(); closeSheet(); $('#galInput').click(); };
-  });
+function updatePhoneHint() {
+  const d = digitsOnly($('#fPhone').value);
+  const hint = $('#phoneHint');
+  const tail = d.replace(/^0+/, '').slice(-9);
+  const dup = tail.length >= 7 && state.reps.find(r => r.id !== editingId && digitsOnly(r.phone).endsWith(tail));
+  if (dup) { hint.textContent = `⚠️ هذا الرقم مسجّل مسبقاً باسم: ${dup.name}`; hint.className = 'hint warn'; }
+  else { hint.textContent = ''; hint.className = 'hint'; }
+  updateWaHint();
 }
+$('#fPhone').addEventListener('input', updatePhoneHint);
 
-function openMenu() {
-  const item = (key, icon, label, sub = '', cls = '') =>
-    `<button class="menu-item ${cls}" data-k="${key}"><svg viewBox="0 0 24 24">${icon}</svg><span>${label}${sub ? `<small>${sub}</small>` : ''}</span></button>`;
-  openSheet(`<h3>${user.name}</h3><p class="muted small" dir="ltr" style="text-align:right;margin-top:-8px">${user.email} • ${user.phone}</p>
-    ${cloudEnabled ? item('sync', '<path d="M4 12a8 8 0 0 1 14-5l2 2M20 12a8 8 0 0 1-14 5l-2-2M20 4v5h-5M4 20v-5h5"/>', 'مزامنة كاملة الآن', 'رفع المحفوظ وجلب كل القوائم من السحابة') : ''}
-    ${item('export', '<path d="M12 3v12M7 10l5 5 5-5M4 19h16"/>', 'حفظ نسخة احتياطية', 'ملف فيه كل القوائم يمكن الاحتفاظ به')}
-    ${item('import', '<path d="M12 15V3M7 8l5-5 5 5M4 19h16"/>', 'استرجاع نسخة احتياطية')}
-    ${item('logout', '<path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/>', 'تسجيل الخروج', 'قوائمك تبقى محفوظة وترجع لها بنفس البيانات', 'danger')}
-    <div class="progress" id="menuProg" hidden><i></i></div>`, body => {
-    body.querySelectorAll('[data-k]').forEach(b => b.onclick = () => menuAction(b.dataset.k, body));
-  });
+// WhatsApp: same number / another number / no WhatsApp
+let waMode = 'same';
+function setWaMode(mode) {
+  waMode = mode;
+  $$('#waToggle button').forEach(b => b.classList.toggle('active', b.dataset.wa === mode));
+  $('#fWaPhone').hidden = mode !== 'other';
+  updateWaHint();
 }
+function updateWaHint() {
+  const hint = $('#waHint');
+  const src = waMode === 'other' ? $('#fWaPhone').value : $('#fPhone').value;
+  if (waMode === 'none') hint.textContent = 'عند الضغط على رقمه ما يظهر زر الواتساب، ويظهر بدله زر دعوة برسالة SMS.';
+  else if (digitsOnly(src).length >= 7) hint.innerHTML = `يفتح الواتساب على: <bdi dir="ltr">+${esc(toIntl(src))}</bdi>`;
+  else hint.textContent = '';
+}
+$('#waToggle').addEventListener('click', e => {
+  const b = e.target.closest('[data-wa]');
+  if (!b) return;
+  setWaMode(b.dataset.wa);
+  if (waMode === 'other') $('#fWaPhone').focus();
+});
+$('#fWaPhone').addEventListener('input', updateWaHint);
 
-async function menuAction(k, body) {
-  if (k === 'logout') {
-    const n = await pendingCount();
-    const ok = await confirmSheet('تسجيل الخروج',
-      n && cloudEnabled ? `هناك ${n} صور لم تُرفع للسحابة بعد، لكنها محفوظة على هذا الهاتف وستُرفع عند دخولك مرة أخرى.` : 'قوائمك تبقى محفوظة. للرجوع إليها سجّل بنفس الاسم والإيميل والرقم.',
-      'خروج');
-    if (!ok) return;
-    localStorage.removeItem('sales-archive-session');
-    user = null; pulled.clear();
-    $('#loginForm').reset();
-    show('login');
-    return;
+$('#repForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const name = $('#fName').value.trim();
+  const phone = toLatinDigits($('#fPhone').value).trim();
+  if (!name) { toast('اكتب اسم المندوب'); $('#fName').focus(); return; }
+  if (digitsOnly(phone).length < 6) { toast('اكتب رقم موبايل صحيح'); $('#fPhone').focus(); return; }
+  const waPhone = waMode === 'other' ? toLatinDigits($('#fWaPhone').value).trim() : '';
+  if (waMode === 'other' && digitsOnly(waPhone).length < 6) { toast('اكتب رقم الواتساب'); $('#fWaPhone').focus(); return; }
+  const existing = state.reps.find(r => r.id === editingId);
+  const rep = {
+    id: editingId || uid(),
+    name,
+    phone,
+    waPhone,
+    noWhatsapp: waMode === 'none',
+    companies: companiesInput.get(),
+    warehouses: warehousesInput.get(),
+    notes: $('#fNotes').value.trim(),
+    createdAt: existing?.createdAt || Date.now(),
+    updatedAt: Date.now(),
+  };
+  // Not awaited: Firestore applies the change locally right away and syncs when online.
+  state.store.save(rep).catch(err => toast('تعذّر الحفظ: ' + err.message, 4000));
+  closeSheet($('#repSheet'));
+  toast(editingId ? 'تم حفظ التعديل ✓' : 'تمت إضافة المندوب ✓');
+});
+
+function deleteRep(rep) {
+  if (!rep || !confirm(`حذف المندوب "${rep.name}" نهائياً؟`)) return false;
+  state.store.remove(rep.id).catch(err => toast('تعذّر الحذف: ' + err.message, 4000));
+  toast('تم حذف المندوب');
+  return true;
+}
+$('#deleteRepBtn').addEventListener('click', () => {
+  if (deleteRep(state.reps.find(r => r.id === editingId))) closeSheet($('#repSheet'));
+});
+
+// Rename / delete a company or warehouse across every rep that has it.
+const splitKey = k => { const i = k.indexOf('|'); return [k.slice(0, i), k.slice(i + 1)]; };
+const fieldOf = kind => (kind === 'warehouse' ? 'warehouses' : 'companies');
+function updateAffiliation(kind, name, mapFn) {
+  const field = fieldOf(kind);
+  for (const rep of state.reps) {
+    const list = rep[field] || [];
+    if (!list.some(x => norm(x) === norm(name))) continue;
+    const next = [];
+    for (const x of list) {
+      const v = norm(x) === norm(name) ? mapFn(x) : x;
+      if (v && !next.some(y => norm(y) === norm(v))) next.push(v);
+    }
+    state.store.save({ ...rep, [field]: next, updatedAt: Date.now() }).catch(err => toast('تعذّر الحفظ: ' + err.message, 4000));
   }
-  if (k === 'sync') {
-    if (!navigator.onLine) return toast('لا يوجد اتصال بالإنترنت');
-    closeSheet(); toast('جاري المزامنة…', 60000);
-    await sync();
-    const c = await initCloud();
-    if (!c) return toast('تعذّر الاتصال بالسحابة');
-    try {
-      await mergeRemote(await cloudApi.listAll(user.uid), null);
-      pulled.clear();
-      await render();
-      toast(syncError ? 'تمت المزامنة جزئياً، حاول مرة أخرى' : 'تمت المزامنة');
-    } catch (e) { console.warn(e); toast('تعذّرت المزامنة'); }
-    return;
-  }
-  if (k === 'export') return exportBackup(body);
-  if (k === 'import') { closeSheet(); $('#importInput').click(); }
+}
+function renameAffiliation(kind, name) {
+  const label = kind === 'warehouse' ? 'المذخر' : 'الشركة';
+  const v = prompt(`الاسم الجديد لـ${label} "${name}":`, name);
+  if (v == null || !v.trim() || v.trim() === name) return;
+  updateAffiliation(kind, name, () => v.trim().replace(/\s+/g, ' '));
+  toast(`تم تعديل اسم ${label} ✓`);
+}
+function deleteAffiliation(kind, name) {
+  const label = kind === 'warehouse' ? 'المذخر' : 'الشركة';
+  if (!confirm(`حذف ${label} "${name}" من كل المندوبين؟\n(المندوبين أنفسهم لا يُحذفون)`)) return;
+  updateAffiliation(kind, name, () => null);
+  toast(`تم حذف ${label}`);
 }
 
-/* ---------- النسخ الاحتياطي ---------- */
-async function exportBackup(body) {
-  const prog = body.querySelector('#menuProg'); prog.hidden = false;
-  const bar = prog.firstElementChild;
-  const all = (await idb.byIndex('photos', 'ym', IDBKeyRange.bound([user.uid, ''], [user.uid, '\uffff']))).filter(p => !p.deleted);
-  if (!all.length) { prog.hidden = true; return toast('لا توجد قوائم لحفظها'); }
-  const parts = [`{"app":"sales-archive","version":1,"user":${JSON.stringify({ name: user.name, email: user.email, phone: user.phone })},"photos":[`];
-  let missing = 0;
-  for (let i = 0; i < all.length; i++) {
-    const p = all[i];
-    let full = p.full;
-    if (!full) { try { full = await getFull(p); } catch { full = null; } }
-    if (!full) missing++;
-    parts.push((i ? ',' : '') + JSON.stringify({
-      id: p.id, date: p.date, createdAt: p.createdAt, note: p.note,
-      thumb: await blobToDataURL(p.thumb), full: full ? await blobToDataURL(full) : null,
-    }));
-    bar.style.width = `${Math.round((i + 1) / all.length * 100)}%`;
+// Call options
+let callingRep = null;
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function smsHref(rep) {
+  const body = `مرحباً ${rep.name}، حاولت أتواصل معك على الواتساب لكن رقمك ما عليه حساب واتساب. ` +
+    `تقدر تحمّل الواتساب من هنا: https://www.whatsapp.com/download`;
+  // iPhone uses "&body=", Android uses "?body="
+  return `sms:${cleanTel(rep.phone)}${isIOS ? '&' : '?'}body=${encodeURIComponent(body)}`;
+}
+function openCall(rep) {
+  callingRep = rep;
+  const noWa = !!rep.noWhatsapp;
+  $('#callTitle').innerHTML = `<b>${esc(rep.name)}</b><span dir="ltr">${esc(prettyPhone(rep.phone))}</span>`;
+  $('#waLink').hidden = noWa;
+  $('#noWaNote').hidden = !noWa;
+  $('#smsLink').hidden = !noWa;
+  if (noWa) $('#smsLink').href = smsHref(rep);
+  else {
+    $('#waLink').href = `https://wa.me/${toIntl(rep.waPhone || rep.phone)}`;
+    $('#waLabel').innerHTML = rep.waPhone
+      ? `واتساب <small dir="ltr">(${esc(prettyPhone(rep.waPhone))})</small>` : 'واتساب';
   }
-  parts.push(']}');
-  const blob = new Blob(parts, { type: 'application/json' });
-  const name = `نسخة-القوائم-${todayISO()}.json`;
-  const file = new File([blob], name, { type: 'application/json' });
-  closeSheet();
+  $('#telLink').href = `tel:${cleanTel(rep.phone)}`;
+  $('#toggleWaBtn').textContent = noWa
+    ? '✅ صار عنده واتساب؟ اضغط هنا لتفعيله'
+    : 'الرقم ما عليه واتساب؟ اضغط هنا لتسجيله';
+  openSheet($('#callSheet'));
+}
+$('#toggleWaBtn').addEventListener('click', () => {
+  const rep = state.reps.find(r => r.id === callingRep.id) || callingRep;
+  const updated = { ...rep, noWhatsapp: !rep.noWhatsapp, updatedAt: Date.now() };
+  state.store.save(updated).catch(err => toast('تعذّر الحفظ: ' + err.message, 4000));
+  openCall(updated);
+  toast(updated.noWhatsapp ? 'تم تسجيله: بدون واتساب' : 'تم تفعيل الواتساب ✓');
+});
+['#waLink', '#telLink', '#smsLink'].forEach(s =>
+  $(s).addEventListener('click', () => setTimeout(() => closeSheet($('#callSheet')), 300)));
+$('#copyBtn').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(cleanTel(callingRep.phone)); toast('تم نسخ الرقم'); }
+  catch { toast(cleanTel(callingRep.phone)); }
+  closeSheet($('#callSheet'));
+});
+
+// ------------------------------------------------------------------
+//  Main view events
+// ------------------------------------------------------------------
+$('#list').addEventListener('click', e => {
+  const call = e.target.closest('[data-call]');
+  if (call) return openCall(state.reps.find(r => r.id === call.dataset.call));
+  const edit = e.target.closest('[data-edit]');
+  if (edit) return openRepForm(state.reps.find(r => r.id === edit.dataset.edit));
+  const del = e.target.closest('[data-del]');
+  if (del) return deleteRep(state.reps.find(r => r.id === del.dataset.del));
+  const ren = e.target.closest('[data-rename]');
+  if (ren) return renameAffiliation(...splitKey(ren.dataset.rename));
+  const dc = e.target.closest('[data-delcomp]');
+  if (dc) return deleteAffiliation(...splitKey(dc.dataset.delcomp));
+  const comp = e.target.closest('[data-company]');
+  if (comp) { setQuery(comp.dataset.company); state.tab = 'reps'; render(); window.scrollTo(0, 0); }
+});
+
+function setQuery(q) {
+  state.query = q;
+  $('#searchInput').value = q;
+  $('#clearSearch').hidden = !q;
+}
+$('#searchInput').addEventListener('input', e => { setQuery(e.target.value); render(); });
+$('#searchInput').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.blur(); });
+$('#clearSearch').addEventListener('click', () => { setQuery(''); render(); $('#searchInput').focus(); });
+$('#tabs').addEventListener('click', e => {
+  const b = e.target.closest('[data-tab]');
+  if (b) { state.tab = b.dataset.tab; render(); }
+});
+$('#addBtn').addEventListener('click', () => openRepForm());
+
+// Settings
+$('#settingsBtn').addEventListener('click', () => {
+  $('#sName').textContent = state.user.name;
+  $('#sEmail').textContent = state.user.email;
+  $('#sMode').textContent = state.store.mode === 'cloud'
+    ? '☁️ البيانات محفوظة سحابياً على إيميلك'
+    : '⚠️ وضع تجريبي: البيانات على هذا الجهاز فقط (لم يتم ربط Firebase)';
+  $('#countryCode').value = getCountryCode();
+  openSheet($('#settingsSheet'));
+});
+$('#countryCode').addEventListener('change', e => {
+  const v = digitsOnly(e.target.value);
+  if (v) localStorage.setItem('countryCode', v);
+  e.target.value = getCountryCode();
+});
+$('#logoutBtn').addEventListener('click', () => {
+  if (!confirm('تسجيل الخروج؟ بياناتك تبقى محفوظة وترجع عند الدخول بنفس الإيميل.')) return;
+  localStorage.removeItem('user');
+  location.reload();
+});
+$('#exportBtn').addEventListener('click', async () => {
+  const data = JSON.stringify({ exportedAt: new Date().toISOString(), reps: state.reps }, null, 2);
+  const fileName = `mandoobeen-${new Date().toISOString().slice(0, 10)}.json`;
+  const file = new File([data], fileName, { type: 'application/json' });
   if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    try { await navigator.share({ files: [file], title: 'نسخة احتياطية - المندوبين' }); } catch {}
+    return;
   }
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = name; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
-  toast(missing ? `تم الحفظ (${missing} صور بدقة مصغرة فقط)` : `تم حفظ ${all.length} قائمة`);
-}
-
-async function importBackup(file) {
-  toast('جاري الاسترجاع…', 60000);
+  a.href = URL.createObjectURL(file);
+  a.download = fileName;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+});
+$('#importInput').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
   try {
-    const data = JSON.parse(await file.text());
-    if (data.app !== 'sales-archive' || !Array.isArray(data.photos)) throw new Error('bad file');
-    let added = 0;
-    for (const r of data.photos) {
-      if (!r.date || !r.thumb) continue;
-      if (await idb.get('photos', r.id)) continue;
-      const thumb = await dataURLToBlob(r.thumb);
-      await idb.put('photos', {
-        id: r.id || newId(), uid: user.uid, date: r.date, ym: r.date.slice(0, 7),
-        createdAt: r.createdAt || Date.now(), note: r.note || '',
-        thumb, full: r.full ? await dataURLToBlob(r.full) : thumb, pending: 1, deleted: 0,
-      });
-      added++;
+    const parsed = JSON.parse(await f.text());
+    const reps = Array.isArray(parsed) ? parsed : parsed.reps;
+    if (!Array.isArray(reps)) throw new Error('bad file');
+    if (!confirm(`استيراد ${reps.length} مندوب؟ (المندوبين الحاليين يبقون كما هم)`)) return;
+    for (const r of reps) {
+      if (!r?.name || !r?.phone) continue;
+      state.store.save({
+        id: r.id || uid(), name: String(r.name), phone: String(r.phone),
+        companies: r.companies || [], warehouses: r.warehouses || [], notes: r.notes || '',
+        waPhone: r.waPhone || '', noWhatsapp: !!r.noWhatsapp,
+        createdAt: r.createdAt || Date.now(), updatedAt: Date.now(),
+      }).catch(() => {});
     }
-    toast(added ? `تم استرجاع ${added} قائمة` : 'كل القوائم موجودة مسبقاً');
-    await render(); sync();
-  } catch (e) {
-    console.warn(e); toast('الملف غير صالح');
-  }
-}
+    toast('تم الاستيراد ✓');
+  } catch { toast('الملف غير صالح'); }
+});
 
-/* ---------- عارض الصور ---------- */
-let vIndex = 0, vURL = null, vSeq = 0;
-function openViewer(idx) {
-  vIndex = idx;
-  $('#viewer').hidden = false;
-  pushOverlay();
-  showViewerItem();
-}
-function closeViewer(noHistory = false) {
-  if ($('#viewer').hidden) return;
-  $('#viewer').hidden = true;
-  if (vURL) { URL.revokeObjectURL(vURL); vURL = null; }
-  $('#vImg').removeAttribute('src');
-  if (!noHistory) popOverlays(1);
-}
-async function showViewerItem() {
-  const seq = ++vSeq;
-  const p = state.items[vIndex];
-  if (!p) return closeViewer();
-  const stage = $('#vStage'); stage.classList.remove('zoomed');
-  const sameDay = state.items.filter(x => x.date === p.date);
-  $('#vInfo').textContent = `${fmtDate(p.date)} • ${sameDay.indexOf(p) + 1} من ${sameDay.length}`;
-  $('#vPrev').disabled = vIndex <= 0;
-  $('#vNext').disabled = vIndex >= state.items.length - 1;
-  const setImg = blob => {
-    if (vURL) URL.revokeObjectURL(vURL);
-    vURL = URL.createObjectURL(blob); $('#vImg').src = vURL;
-  };
-  if (p.full) { $('#vLoading').hidden = true; setImg(p.full); return; }
-  setImg(p.thumb);
-  $('#vLoading').hidden = false;
+// ------------------------------------------------------------------
+//  Login & startup
+// ------------------------------------------------------------------
+async function start(user) {
+  state.user = user;
+  $('#loginView').hidden = true;
+  $('#mainView').hidden = false;
+  $('#helloText').textContent = `أهلاً ${user.name} 👋`;
+  $('#list').innerHTML = emptyBox('⏳', 'جاري التحميل…');
   try {
-    const full = await getFull(p);
-    if (seq !== vSeq) return;
-    if (full) setImg(full);
-    else if (!navigator.onLine) toast('الصورة الكاملة تحتاج إنترنت (المعروض نسخة مصغرة)');
-  } catch (e) { console.warn(e); }
-  if (seq === vSeq) $('#vLoading').hidden = true;
-}
-$('#vClose').onclick = () => closeViewer();
-$('#vPrev').onclick = () => { if (vIndex > 0) { vIndex--; showViewerItem(); } };
-$('#vNext').onclick = () => { if (vIndex < state.items.length - 1) { vIndex++; showViewerItem(); } };
-$('#vImg').addEventListener('dblclick', () => $('#vStage').classList.toggle('zoomed'));
-{
-  let sx = 0, sy = 0, t0 = 0;
-  const st = $('#vStage');
-  st.addEventListener('touchstart', e => { if (e.touches.length === 1) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; t0 = Date.now(); } }, { passive: true });
-  st.addEventListener('touchend', e => {
-    if (st.classList.contains('zoomed') || e.changedTouches.length !== 1) return;
-    const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy;
-    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5 && Date.now() - t0 < 600) {
-      // في الواجهة العربية: السحب لليسار = التالية
-      if (dx < 0) $('#vNext').click(); else $('#vPrev').click();
+    state.store = FB_CONFIG ? await createCloudStore(user.email, user.name) : createLocalStore(user.email);
+  } catch (err) {
+    console.error(err);
+    $('#list').innerHTML = emptyBox('📡', 'تعذّر الاتصال بقاعدة البيانات.<br>تأكد من الإنترنت ثم أعد فتح البرنامج.');
+    return;
+  }
+  if (state.store.mode === 'cloud') migrateLocalToCloud(user.email);
+  state.store.subscribe(
+    reps => { state.reps = reps; render(); },
+    err => {
+      console.error(err);
+      const msg = err.code === 'permission-denied'
+        ? 'قاعدة البيانات رفضت الاتصال: تأكد من لصق قواعد firestore.rules في Firebase ← Firestore ← Rules'
+        : err.code === 'not-found' || /database .* does not exist/i.test(err.message)
+          ? 'لم يتم إنشاء Firestore Database بعد في مشروع Firebase'
+          : 'خطأ في قاعدة البيانات: ' + err.message;
+      $('#list').innerHTML = emptyBox('⚠️', esc(msg));
     }
-  }, { passive: true });
+  );
 }
-$('#vShare').onclick = async () => {
-  const p = state.items[vIndex]; if (!p) return;
-  const blob = p.full || (await getFull(p).catch(() => null)) || p.thumb;
-  const file = new File([blob], `قائمة-${p.date}.jpg`, { type: 'image/jpeg' });
-  if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: `قائمة ${fmtDate(p.date)}` }); } catch { /* أُلغيت */ }
-  } else {
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = file.name; a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
-  }
-};
-$('#vDelete').onclick = async () => {
-  const p = state.items[vIndex]; if (!p) return;
-  const ok = await confirmSheet('حذف القائمة؟', `سيتم حذف هذه الصورة من تاريخ ${fmtDate(p.date)} نهائياً من الهاتف والسحابة.`, 'حذف', true);
-  if (!ok) return;
-  const fresh = await idb.get('photos', p.id);
-  if (fresh) {
-    if (!cloudEnabled) await idb.del('photos', p.id);
-    else { fresh.deleted = 1; fresh.pending = 1; fresh.full = null; await idb.put('photos', fresh); }
-  }
-  state.items.splice(vIndex, 1);
-  toast('تم الحذف');
-  if (!state.items.length) closeViewer(); else { vIndex = Math.min(vIndex, state.items.length - 1); showViewerItem(); }
-  renderMonths(); renderList({ skipPull: true }); sync();
-};
-$('#vMove').onclick = () => {
-  const p = state.items[vIndex]; if (!p) return;
-  openSheet(`<h3>تغيير تاريخ القائمة</h3>
-    <label>التاريخ الصحيح<input type="date" id="mvDate" value="${p.date}"></label>
-    <div class="row"><button class="btn" data-no>إلغاء</button><button class="btn primary" data-ok>حفظ</button></div>`, body => {
-    body.querySelector('[data-no]').onclick = () => closeSheet();
-    body.querySelector('[data-ok]').onclick = async () => {
-      const d = body.querySelector('#mvDate').value;
-      if (!d || d === p.date) return closeSheet();
-      closeSheet(true); closeViewer(true); popOverlays(2);
-      const fresh = await idb.get('photos', p.id);
-      if (!fresh) return;
-      if (!fresh.full) fresh.full = await getFull(fresh).catch(() => null);
-      fresh.date = d; fresh.ym = d.slice(0, 7); fresh.pending = 1;
-      await idb.put('photos', fresh);
-      toast(`نُقلت إلى ${fmtDate(d)}`);
-      goToDate(d);
-      sync();
-    };
-  });
-};
 
-/* =========================================================
-   ربط الأحداث
-   ========================================================= */
-$('#loginForm').addEventListener('submit', async e => {
+// Reps saved on this device before Firebase was connected are uploaded once, so nothing is lost.
+function migrateLocalToCloud(email) {
+  const key = 'reps:' + email;
+  let local = [];
+  try { local = JSON.parse(localStorage.getItem(key)) || []; } catch {}
+  if (!local.length) return;
+  Promise.all(local.map(r => state.store.save(r)))
+    .then(() => { localStorage.removeItem(key); toast(`تم رفع ${local.length} مندوب من الجهاز إلى السحابة ☁️`, 3500); })
+    .catch(err => console.error('migration failed', err));
+}
+
+$('#loginForm').addEventListener('submit', e => {
   e.preventDefault();
-  const name = $('#inName').value, email = $('#inEmail').value, phone = $('#inPhone').value;
-  const err = $('#loginErr'); err.hidden = true;
-  const fail = m => { err.textContent = m; err.hidden = false; };
-  if (normName(name).length < 2) return fail('اكتب الاسم');
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normEmail(email))) return fail('الإيميل غير صحيح');
-  if (phoneKey(phone).length < 7) return fail('رقم الموبايل غير صحيح');
-  const btn = $('#loginBtn'); btn.disabled = true; btn.textContent = 'جاري الدخول…';
-  try {
-    user = await login(name, email, phone);
-    await startApp();
-  } catch (ex) {
-    fail(ex.message || 'حدث خطأ، حاول مرة أخرى');
-  } finally { btn.disabled = false; btn.textContent = 'دخول'; }
+  const name = $('#loginName').value.trim();
+  const email = $('#loginEmail').value.trim().toLowerCase();
+  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { toast('اكتب الاسم وإيميل صحيح'); return; }
+  const user = { name, email };
+  localStorage.setItem('user', JSON.stringify(user));
+  start(user);
 });
 
-$('#cameraBtn').onclick = () => { addDate = todayISO(); $('#camInput').click(); };
-$('#moreAddBtn').onclick = openAddSheet;
-for (const id of ['#camInput', '#galInput']) {
-  $(id).addEventListener('change', e => {
-    const files = [...e.target.files]; e.target.value = '';
-    addPhotos(files, addDate || todayISO());
-  });
-}
-$('#importInput').addEventListener('change', e => {
-  const f = e.target.files[0]; e.target.value = '';
-  if (f) importBackup(f);
-});
-$('#menuBtn').onclick = openMenu;
-$('#yearPrev').onclick = () => { state.year--; state.day = null; render(); };
-$('#yearNext').onclick = () => { state.year++; state.day = null; render(); };
-$('#yearLabel').onclick = () => {
-  const n = new Date(); state.year = n.getFullYear(); state.month = n.getMonth() + 1; state.day = null; render();
-};
-$('#showMonthBtn').onclick = () => { state.day = null; $('#searchText').value = ''; renderList(); };
-$('#searchForm').addEventListener('submit', e => {
-  e.preventDefault();
-  const iso = parseUserDate($('#searchText').value);
-  if (!iso) return toast('اكتب التاريخ هكذا: يوم/شهر/سنة مثل 1/1/2027');
-  $('#searchText').blur();
-  goToDate(iso);
-});
-$('#pickDateBtn').onclick = () => {
-  const d = $('#searchDate');
-  d.value = state.day || todayISO();
-  try { d.showPicker(); } catch { d.focus(); d.click(); }
-};
-$('#searchDate').addEventListener('change', e => {
-  if (!e.target.value) return;
-  $('#searchText').value = fmtDate(e.target.value);
-  goToDate(e.target.value);
-});
-
-window.addEventListener('online', () => { updateStatus(); sync(); });
-window.addEventListener('offline', () => updateStatus());
-document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
-setInterval(() => sync(), 60_000);
-
-/* =========================================================
-   البدء
-   ========================================================= */
-async function startApp() {
-  $('#userName').textContent = user.name;
-  const n = new Date();
-  state.year = n.getFullYear(); state.month = n.getMonth() + 1; state.day = null;
-  show('app');
-  await render();
-  updateStatus();
-  sync();
-}
-
-(async function boot() {
-  // نطلب من المتصفح ألا يمسح بيانات التطبيق أبداً
-  navigator.storage?.persist?.().catch(() => {});
+(function init() {
+  let user = null;
+  try { user = JSON.parse(localStorage.getItem('user')); } catch {}
+  if (user?.email) start(user);
+  else {
+    $('#loginView').hidden = false;
+    if (!FB_CONFIG) $('#modeNote').textContent = 'وضع تجريبي: البيانات تُحفظ على هذا الجهاز فقط حتى يتم ربط Firebase.';
+  }
+  // Service worker (offline + install) only works over http(s), not when opened as a file.
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
-  const uid = localStorage.getItem('sales-archive-session');
-  if (uid) {
-    user = await idb.get('users', uid);
-    if (user) { await startApp(); return; }
-  }
-  show('login');
+})();
 })();
